@@ -103,10 +103,11 @@ func hasHostCgroupRoot(rootfs string, privateNS bool, rawPrefix string, localMat
 	return localMatchesHost()
 }
 
-// Root returns the host cgroupfs root, falling back to HOST_MOUNT_PREFIX when
-// running inside a private cgroup namespace.
+// Root returns the host cgroupfs root. When HOST_MOUNT_PREFIX exposes the host
+// /sys/fs/cgroup tree, prefer it even on kernels without cgroup namespaces
+// (e.g. Linux 3.10) where containers still mount a scoped /sys/fs/cgroup view.
 func Root() string {
-	if RootfsDefaultPath != defaultCgroupRoot || !InPrivateCgroupNS() {
+	if RootfsDefaultPath != defaultCgroupRoot {
 		return RootfsDefaultPath
 	}
 	if hostRoot := resolveHostCgroupRoot(os.Getenv("HOST_MOUNT_PREFIX")); hostRoot != "" {

@@ -58,7 +58,27 @@ type containerRefreshRetry struct {
 var (
 	containerManagerMu sync.Mutex
 	containerManager   *containerController
+
+	initKubeletPodListPort = kubeletPodListPortCacheUpdate
+	initKubeletConfig      = kubeletConfigCacheMustUpdate
+	initContainerCgroupCSS = containerCgroupCssInit
 )
+
+func initContainerProducer(ctx context.Context, cfg *ManagerCtx) error {
+	if err := initKubeletPodListPort(ctx, cfg); err != nil {
+		return err
+	}
+	if err := initKubeletConfig(cfg); err != nil {
+		return err
+	}
+	if err := initContainerCgroupCSS(); err != nil {
+		// Kernels without BTF/CO-RE cannot attach CSS probes, but periodic
+		// kubelet polling still populates container metadata for non-eBPF
+		// consumers such as Java and Python profiling.
+		log.WithError(err).Warn("cgroup CSS tracking unavailable; continuing with periodic kubelet container sync")
+	}
+	return nil
+}
 
 // InitManager starts one shared producer before any initial container lookup.
 // Transient startup failures are visible to subscribers and retried by the
@@ -105,13 +125,7 @@ func InitManager(config *ManagerCtx) error {
 	dockerAPIVersion = config.DockerAPIVersion
 	controller := newContainerController(containerView)
 	controller.initialize = func(ctx context.Context) error {
-		if err := kubeletPodListPortCacheUpdate(ctx, &managerConfig); err != nil {
-			return err
-		}
-		if err := kubeletConfigCacheMustUpdate(&managerConfig); err != nil {
-			return err
-		}
-		return containerCgroupCssInit()
+		return initContainerProducer(ctx, &managerConfig)
 	}
 	containerManager = controller
 	controller.start()

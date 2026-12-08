@@ -124,3 +124,22 @@ func TestResolveHostCgroupRootCachesAndNormalizesPrefix(t *testing.T) {
 		t.Fatal("sameFileByPath on distinct directories returned true")
 	}
 }
+
+func TestRootPrefersHostMountPrefix(t *testing.T) {
+	t.Cleanup(func() {
+		hostRootMu.Lock()
+		cachedPrefix = ""
+		cachedHostRoot = ""
+		cachedChecked = false
+		hostRootMu.Unlock()
+	})
+	host := t.TempDir()
+	want := filepath.Join(host, "sys", "fs", "cgroup")
+	if err := os.MkdirAll(want, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOST_MOUNT_PREFIX", host)
+	if got := Root(); got != want {
+		t.Fatalf("Root() = %q, want %q", got, want)
+	}
+}

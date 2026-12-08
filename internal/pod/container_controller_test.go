@@ -408,3 +408,61 @@ func TestContainerControllerReconcilesWithoutHint(t *testing.T) {
 		t.Fatalf("missing deletion event: update=%+v, err=%v", update, err)
 	}
 }
+
+func TestInitContainerProducerFallsBackWithoutCgroupCSS(t *testing.T) {
+	useContainerdForTest(t)
+	origPort, origCfg, origCSS := initKubeletPodListPort, initKubeletConfig, initContainerCgroupCSS
+	t.Cleanup(func() {
+		initKubeletPodListPort = origPort
+		initKubeletConfig = origCfg
+		initContainerCgroupCSS = origCSS
+	})
+
+	initKubeletPodListPort = func(context.Context, *ManagerCtx) error { return nil }
+	initKubeletConfig = func(*ManagerCtx) error { return nil }
+	initContainerCgroupCSS = func() error {
+		return errors.New("load kernel BTF: open /sys/kernel/btf/vmlinux: no such file or directory")
+	}
+
+	id := strings.Repeat("c", 64)
+	store := newContainerStore()
+	c := newContainerController(store)
+	c.initialize = func(ctx context.Context) error {
+		return initContainerProducer(ctx, &ManagerCtx{})
+	}
+	c.fetch = func(context.Context) (corev1.PodList, error) {
+		return runningPodListForTest(id), nil
+	}
+	c.resolve = func(cid string, _ *corev1.Container, _ *corev1.ContainerStatus, _ *corev1.Pod) (*containerRecord, error) {
+		return containerRecordForTest(cid), nil
+	}
+	c.start()
+	t.Cleanup(func() { c.cancel(); <-c.done })
+
+	sub := subscribeForTest(t, store)
+	waitContainerViewForTest(t, sub, 1)
+}
+
+func TestInitContainerProducerPropagatesKubeletErrors(t *testing.T) {
+	origPort, origCfg, origCSS := initKubeletPodListPort, initKubeletConfig, initContainerCgroupCSS
+	t.Cleanup(func() {
+		initKubeletPodListPort = origPort
+		initKubeletConfig = origCfg
+		initContainerCgroupCSS = origCSS
+	})
+
+	wantPortErr := errors.New("kubelet 403 forbidden")
+	initKubeletPodListPort = func(context.Context, *ManagerCtx) error { return wantPortErr }
+	initKubeletConfig = func(*ManagerCtx) error { return nil }
+	initContainerCgroupCSS = func() error { return nil }
+	if err := initContainerProducer(t.Context(), &ManagerCtx{}); !errors.Is(err, wantPortErr) {
+		t.Fatalf("got err=%v, want %v", err, wantPortErr)
+	}
+
+	wantCfgErr := errors.New("kubelet config unavailable")
+	initKubeletPodListPort = func(context.Context, *ManagerCtx) error { return nil }
+	initKubeletConfig = func(*ManagerCtx) error { return wantCfgErr }
+	if err := initContainerProducer(t.Context(), &ManagerCtx{}); !errors.Is(err, wantCfgErr) {
+		t.Fatalf("got err=%v, want %v", err, wantCfgErr)
+	}
+}
