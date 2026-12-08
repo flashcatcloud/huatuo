@@ -31,13 +31,22 @@ const defaultDockerRootDir = "/var/lib/docker"
 
 var containerdStateDirs = []string{"/run/containerd", "/run/k3s/containerd"}
 
+// containerdLookupDirs returns the CRI-reported state dir, or every known dir
+// (first match wins, in order) when CRI was unavailable.
+func containerdLookupDirs(stateDir string) []string {
+	if stateDir == "" {
+		return containerdStateDirs
+	}
+	return []string{stateDir}
+}
+
 func containerInitPid(containerID string) (int, error) {
 	provider, dockerRoot, containerdState := containerRuntimeState()
 	switch provider {
 	case containerProviderDocker:
 		return firstInitPID([]string{dockerRoot}, containerID, containerInitPIDInDockerRoot)
 	case containerProviderContainerd:
-		return firstInitPID([]string{containerdState}, containerID, containerInitPIDInContainerdState)
+		return firstInitPID(containerdLookupDirs(containerdState), containerID, containerInitPIDInContainerdState)
 	default:
 		return -1, fmt.Errorf("container provider not initialized")
 	}
@@ -114,7 +123,7 @@ func containerInitPIDByID(containerID string) (int, error) {
 	case containerProviderDocker:
 		return firstInitPID([]string{dockerRoot}, containerID, containerInitPIDInDockerRoot)
 	case containerProviderContainerd:
-		return firstInitPID([]string{containerdState}, containerID, containerInitPIDInContainerdState)
+		return firstInitPID(containerdLookupDirs(containerdState), containerID, containerInitPIDInContainerdState)
 	}
 
 	dockerPID, dockerErr := firstInitPID([]string{defaultDockerRootDir}, containerID, containerInitPIDInDockerRoot)

@@ -17,6 +17,8 @@ package pod
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -406,5 +408,195 @@ func TestContainerControllerReconcilesWithoutHint(t *testing.T) {
 	update, err := sub.DrainEvents()
 	if err != nil || len(update.Events) != 1 || update.Events[0].Kind != ContainerDeleted || update.Events[0].Container.Key.ID != id {
 		t.Fatalf("missing deletion event: update=%+v, err=%v", update, err)
+	}
+}
+
+func TestInitContainerProducerFallsBackWithoutCgroupCSS(t *testing.T) {
+	useContainerdForTest(t)
+	origPort, origCfg, origCSS := initKubeletPodListPort, initKubeletConfig, initContainerCgroupCSS
+	t.Cleanup(func() {
+		initKubeletPodListPort = origPort
+		initKubeletConfig = origCfg
+		initContainerCgroupCSS = origCSS
+	})
+
+	initKubeletPodListPort = func(context.Context, *ManagerCtx) error { return nil }
+	initKubeletConfig = func(*ManagerCtx) error { return nil }
+	initContainerCgroupCSS = func() error {
+		return fmt.Errorf("%w: load kernel BTF: %w", errCgroupCSSUnsupported, os.ErrNotExist)
+	}
+
+	id := strings.Repeat("c", 64)
+	store := newContainerStore()
+	c := newContainerController(store)
+	c.initialize = func(ctx context.Context) error {
+		return initContainerProducer(ctx, &ManagerCtx{})
+	}
+	c.fetch = func(context.Context) (corev1.PodList, error) {
+		return runningPodListForTest(id), nil
+	}
+	c.resolve = func(cid string, _ *corev1.Container, _ *corev1.ContainerStatus, _ *corev1.Pod) (*containerRecord, error) {
+		return containerRecordForTest(cid), nil
+	}
+	c.start()
+	t.Cleanup(func() { c.cancel(); <-c.done })
+
+	sub := subscribeForTest(t, store)
+	waitContainerViewForTest(t, sub, 1)
+	// Releasing without CSS ownership must be a safe no-op.
+	containerCgroupCssRelease()
+}
+
+func TestInitContainerProducerPropagatesTransientAndMissingArtifactCSSErrors(t *testing.T) {
+	origPort, origCfg, origCSS := initKubeletPodListPort, initKubeletConfig, initContainerCgroupCSS
+	t.Cleanup(func() {
+		initKubeletPodListPort = origPort
+		initKubeletConfig = origCfg
+		initContainerCgroupCSS = origCSS
+	})
+
+	initKubeletPodListPort = func(context.Context, *ManagerCtx) error { return nil }
+	initKubeletConfig = func(*ManagerCtx) error { return nil }
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "missing_bpf_artifact", err: fmt.Errorf("load bpf: %w", os.ErrNotExist)},
+		{name: "transient_perf_error", err: errors.New("temporary perf buffer exhaustion")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initContainerCgroupCSS = func() error { return tc.err }
+			if err := initContainerProducer(t.Context(), &ManagerCtx{}); !errors.Is(err, tc.err) {
+				t.Fatalf("got err=%v, want %v", err, tc.err)
+			}
+		})
+	}
+}
+
+func TestContainerControllerRecoversExhaustedReadinessOnPeriodicResync(t *testing.T) {
+	useContainerdForTest(t)
+	healthy := strings.Repeat("e", 64)
+	id := strings.Repeat("d", 64)
+	store := newContainerStore()
+	c := newContainerController(store)
+	c.resyncInterval = 25 * time.Millisecond
+	c.fetch = func(context.Context) (corev1.PodList, error) {
+		return runningPodListForTest(healthy, id), nil
+	}
+	var mu sync.Mutex
+	attempts := 0
+	healthyAttempts := 0
+	c.resolve = func(cid string, _ *corev1.Container, _ *corev1.ContainerStatus, _ *corev1.Pod) (*containerRecord, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if cid == healthy {
+			healthyAttempts++
+			return containerRecordForTest(cid), nil
+		}
+		attempts++
+		if attempts <= 3 {
+			return nil, errors.New("init pid not ready")
+		}
+		return containerRecordForTest(cid), nil
+	}
+	c.start()
+	t.Cleanup(func() { c.cancel(); <-c.done })
+
+	sub := subscribeForTest(t, store)
+	waitContainerViewForTest(t, sub, 2)
+	mu.Lock()
+	gotAttempts := attempts
+	gotHealthy := healthyAttempts
+	mu.Unlock()
+	if gotAttempts < 4 {
+		t.Fatalf("expected recovery after 3 failed attempts, got %d", gotAttempts)
+	}
+	if gotHealthy != 1 {
+		t.Fatalf("expected healthy sibling to be resolved once, got %d", gotHealthy)
+	}
+}
+
+func TestInitContainerProducerPropagatesKubeletErrors(t *testing.T) {
+	origPort, origCfg, origCSS := initKubeletPodListPort, initKubeletConfig, initContainerCgroupCSS
+	t.Cleanup(func() {
+		initKubeletPodListPort = origPort
+		initKubeletConfig = origCfg
+		initContainerCgroupCSS = origCSS
+	})
+
+	wantPortErr := errors.New("kubelet 403 forbidden")
+	initKubeletPodListPort = func(context.Context, *ManagerCtx) error { return wantPortErr }
+	initKubeletConfig = func(*ManagerCtx) error { return nil }
+	initContainerCgroupCSS = func() error { return nil }
+	if err := initContainerProducer(t.Context(), &ManagerCtx{}); !errors.Is(err, wantPortErr) {
+		t.Fatalf("got err=%v, want %v", err, wantPortErr)
+	}
+
+	wantCfgErr := errors.New("kubelet config unavailable")
+	initKubeletPodListPort = func(context.Context, *ManagerCtx) error { return nil }
+	initKubeletConfig = func(*ManagerCtx) error { return wantCfgErr }
+	if err := initContainerProducer(t.Context(), &ManagerCtx{}); !errors.Is(err, wantCfgErr) {
+		t.Fatalf("got err=%v, want %v", err, wantCfgErr)
+	}
+}
+
+func TestTakeRefreshRequestRearmsOnlyExhaustedReadiness(t *testing.T) {
+	exhausted, removing, creating, fresh := "a", "b", "c", "d"
+	newRetries := func() map[string]*containerRefreshRetry {
+		return map[string]*containerRefreshRetry{
+			exhausted: {attempts: 3},
+			removing:  {attempts: 3, awaitingRemoval: true},
+			creating:  {attempts: 3, awaitingCreation: true},
+			fresh:     {attempts: 1},
+		}
+	}
+	attemptsOf := func(c *containerController) map[string]int {
+		got := make(map[string]int, len(c.retries))
+		for id, r := range c.retries {
+			got[id] = r.attempts
+		}
+		return got
+	}
+
+	c := newContainerController(newTestContainerStore())
+
+	c.full, c.retries = false, newRetries()
+	if hints, full := c.takeRefreshRequest(true); full || len(hints) != 0 {
+		t.Fatalf("periodic drain: hints=%v full=%t", hints, full)
+	}
+	if got := attemptsOf(c); got[exhausted] != 2 || got[removing] != 3 || got[creating] != 3 || got[fresh] != 1 {
+		t.Fatalf("periodic resync: attempts=%v, want only %q re-armed to 2", got, exhausted)
+	}
+
+	// A hint-driven round must not re-arm unrelated exhausted entries.
+	c.retries = newRetries()
+	c.request("e", false)
+	if hints, _ := c.takeRefreshRequest(true); len(hints) != 1 {
+		t.Fatalf("hint round: hints=%v, want exactly the hinted container", hints)
+	} else if _, ok := hints["e"]; !ok {
+		t.Fatalf("hint round: hints=%v, want container %q", hints, "e")
+	}
+	if got := attemptsOf(c); got[exhausted] != 3 {
+		t.Fatalf("hint round: attempts=%v, want %q to stay exhausted", got, exhausted)
+	}
+
+	// A full refresh clears retries itself; the drain must not touch them.
+	c.retries = newRetries()
+	c.mu.Lock()
+	c.full = true
+	c.mu.Unlock()
+	if _, full := c.takeRefreshRequest(true); !full {
+		t.Fatal("full flag was not drained")
+	}
+	if got := attemptsOf(c); got[exhausted] != 3 {
+		t.Fatalf("full round: attempts=%v, want %q unchanged", got, exhausted)
+	}
+
+	// Fast-retry rounds (not periodic) never re-arm.
+	c.retries = newRetries()
+	c.takeRefreshRequest(false)
+	if got := attemptsOf(c); got[exhausted] != 3 {
+		t.Fatalf("non-periodic round: attempts=%v, want %q unchanged", got, exhausted)
 	}
 }

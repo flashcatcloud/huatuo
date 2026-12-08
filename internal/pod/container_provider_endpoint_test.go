@@ -259,3 +259,84 @@ func TestDockerHostResolvesAbsoluteSymlinkUnderHostPrefix(t *testing.T) {
 		t.Fatalf("excessive symlink chain resolved to %q, want original unprefixed path without escaping", got)
 	}
 }
+
+func TestInitContainerdProviderEnvFallsBackToAllStateDirs(t *testing.T) {
+	// Absolute paths that never exist on the test machine, so a real local
+	// /run/containerd or /run/k3s/containerd cannot influence the result.
+	stateA := "/huatuo-test-absent/containerd-a"
+	stateB := "/huatuo-test-absent/containerd-b"
+	id := strings.Repeat("b", 64)
+	host := t.TempDir()
+	for _, dir := range []string{stateA, stateB} {
+		if err := os.MkdirAll(filepath.Join(host, dir, "io.containerd.runtime.v2.task", "k8s.io"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Only the second instance owns the container.
+	taskDir := filepath.Join(host, stateB, "io.containerd.runtime.v2.task", "k8s.io", id)
+	if err := os.MkdirAll(taskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "init.pid"), []byte("4242"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOST_MOUNT_PREFIX", host)
+
+	oldEndpoint := kubeletRuntimeEndpoint
+	kubeletRuntimeEndpoint = "unix://" + filepath.Join(t.TempDir(), "missing.sock")
+	t.Cleanup(func() { kubeletRuntimeEndpoint = oldEndpoint })
+
+	oldDirs := containerdStateDirs
+	containerdStateDirs = []string{stateA, stateB}
+	t.Cleanup(func() { containerdStateDirs = oldDirs })
+
+	initMu.Lock()
+	savedProvider, savedState := currContainerProvider, containerdStateDir
+	currContainerProvider, containerdStateDir = containerProviderNoop, ""
+	initMu.Unlock()
+	t.Cleanup(func() {
+		initMu.Lock()
+		currContainerProvider, containerdStateDir = savedProvider, savedState
+		initMu.Unlock()
+	})
+
+	if err := initContainerdProviderEnv(); err != nil {
+		t.Fatalf("initContainerdProviderEnv() error = %v, want fallback success", err)
+	}
+	if currContainerProvider != containerProviderContainerd || containerdStateDir != "" {
+		t.Fatalf("fallback state: provider=%q stateDir=%q, want containerd with unpinned state dir",
+			currContainerProvider, containerdStateDir)
+	}
+	// Both lookup entry points must find the container in the second instance
+	// even though the first instance also has a k8s.io task directory.
+	for name, resolve := range map[string]func(string) (int, error){
+		"containerInitPid":     containerInitPid,
+		"containerInitPIDByID": containerInitPIDByID,
+	} {
+		pid, err := resolve(id)
+		if err != nil || pid != 4242 {
+			t.Fatalf("%s() = %d, %v; want 4242", name, pid, err)
+		}
+	}
+
+	// A regular file at k8s.io is not a task dir: the CRI error is returned
+	// and provider state is left untouched for later retries.
+	fileHost := t.TempDir()
+	fileTasksParent := filepath.Join(fileHost, stateA, "io.containerd.runtime.v2.task")
+	if err := os.MkdirAll(fileTasksParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fileTasksParent, "k8s.io"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOST_MOUNT_PREFIX", fileHost)
+	initMu.Lock()
+	currContainerProvider, containerdStateDir = containerProviderNoop, ""
+	initMu.Unlock()
+	if err := initContainerdProviderEnv(); err == nil {
+		t.Fatal("initContainerdProviderEnv() = nil, want CRI error when no valid task dir exists")
+	}
+	if currContainerProvider != containerProviderNoop || containerdStateDir != "" {
+		t.Fatalf("failed fallback mutated state: provider=%q stateDir=%q", currContainerProvider, containerdStateDir)
+	}
+}

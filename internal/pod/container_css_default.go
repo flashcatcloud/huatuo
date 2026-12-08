@@ -37,6 +37,7 @@ import (
 	"github.com/ccfos/huatuo/internal/utils/bytesutil"
 	"github.com/ccfos/huatuo/pkg/types"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
 	mapset "github.com/deckarep/golang-set"
 )
@@ -259,7 +260,17 @@ func cgroupCssNotifyFile() {
 var (
 	cgroupSubSysInitMu sync.Mutex
 	cgroupSubSysLoader = loadCgroupSubSysIDs
+
+	kernelBTFPath           = "/sys/kernel/btf/vmlinux"
+	startCgroupCSSEventSync = cgroupCssInitEventSync
+	syncExistingCgroupCSS   = cgroupCssExistedSync
 )
+
+func isUnsupportedCgroupBPFError(err error) bool {
+	return errors.Is(err, ebpf.ErrNotSupported) ||
+		errors.Is(err, syscall.ENOSYS) ||
+		errors.Is(err, syscall.EOPNOTSUPP)
+}
 
 func cgroupInitSubSysIDs() error {
 	cgroupSubSysInitMu.Lock()
@@ -272,8 +283,11 @@ func cgroupInitSubSysIDs() error {
 }
 
 func loadCgroupSubSysIDs() error {
-	spec, err := btf.LoadSpec("/sys/kernel/btf/vmlinux")
+	spec, err := btf.LoadSpec(kernelBTFPath)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: load kernel BTF: %w", errCgroupCSSUnsupported, err)
+		}
 		return fmt.Errorf("load kernel BTF: %w", err)
 	}
 
@@ -457,11 +471,17 @@ func containerCgroupCssInit() error {
 	if err := cgroupInitSubSysIDs(); err != nil {
 		return err
 	}
-	if err := cgroupCssInitEventSync(); err != nil {
+	if err := startCgroupCSSEventSync(); err != nil {
+		if isUnsupportedCgroupBPFError(err) {
+			return fmt.Errorf("%w: %w", errCgroupCSSUnsupported, err)
+		}
 		return err
 	}
-	if err := cgroupCssExistedSync(); err != nil {
+	if err := syncExistingCgroupCSS(); err != nil {
 		closeCgroupLifecycle()
+		if isUnsupportedCgroupBPFError(err) {
+			return fmt.Errorf("%w: %w", errCgroupCSSUnsupported, err)
+		}
 		return err
 	}
 	cgroupPodLifecycleOwned = true
