@@ -16,6 +16,7 @@ package pod
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -56,6 +57,8 @@ type containerRefreshRetry struct {
 }
 
 var (
+	errCgroupCSSUnsupported = errors.New("cgroup CSS tracking unsupported by kernel")
+
 	containerManagerMu sync.Mutex
 	containerManager   *containerController
 
@@ -72,6 +75,9 @@ func initContainerProducer(ctx context.Context, cfg *ManagerCtx) error {
 		return err
 	}
 	if err := initContainerCgroupCSS(); err != nil {
+		if !errors.Is(err, errCgroupCSSUnsupported) {
+			return err
+		}
 		// Kernels without BTF/CO-RE cannot attach CSS probes, but periodic
 		// kubelet polling still populates container metadata for non-eBPF
 		// consumers such as Java and Python profiling.
@@ -205,6 +211,7 @@ func (c *containerController) run(ctx context.Context) {
 	delay := time.Second
 	due := time.Now()
 	initialized := c.initialize == nil
+	periodicResync := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -212,6 +219,7 @@ func (c *containerController) run(ctx context.Context) {
 		case <-c.wake:
 			// Leave the timer unchanged on duplicate hints; bursts must not
 			// postpone synchronization forever.
+			periodicResync = false
 			if time.Until(due) > containerRefreshDelay {
 				due = time.Now().Add(containerRefreshDelay)
 				timer.Reset(containerRefreshDelay)
@@ -232,6 +240,15 @@ func (c *containerController) run(ctx context.Context) {
 			hints, full := c.hints, c.full
 			c.hints, c.full = make(map[string]bool), false
 			c.mu.Unlock()
+			if periodicResync && !full && len(hints) == 0 {
+				// Without CSS hints, probe previously-exhausted containers once
+				// per periodic resync so transient runtime/procfs failures can recover.
+				for _, pending := range c.retries {
+					if pending.attempts >= 3 && !pending.awaitingCreation && !pending.awaitingRemoval {
+						pending.attempts = 2
+					}
+				}
+			}
 			snapshot, err, retry := c.refresh(ctx, hints, full)
 			if ctx.Err() != nil {
 				return
@@ -243,6 +260,7 @@ func (c *containerController) run(ctx context.Context) {
 			// Kernel hints can precede kubelet status or be lost entirely.
 			// Keep reconciling membership after readiness retries are exhausted.
 			next := c.resyncInterval
+			periodicResync = !retry
 			if retry {
 				next = min(delay, c.resyncInterval)
 				delay = min(2*delay, c.resyncInterval)
@@ -257,7 +275,7 @@ func (c *containerController) run(ctx context.Context) {
 
 // refresh retries unresolved instances without re-resolving healthy records.
 // Upstream query failures retry with capped backoff; individual readiness
-// failures stop after three attempts and remain visible until another hint.
+// failures stop fast retries after three attempts until another hint or periodic resync.
 // Deletion hints keep retrying until kubelet confirms absence.
 func (c *containerController) refresh(ctx context.Context, hints map[string]bool, full bool) (containerSnapshot, error, bool) {
 	if full {

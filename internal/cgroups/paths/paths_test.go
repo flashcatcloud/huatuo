@@ -83,7 +83,7 @@ func TestResolveHostCgroupRootCachesAndNormalizesPrefix(t *testing.T) {
 	})
 	host := t.TempDir()
 	want := filepath.Join(host, "sys", "fs", "cgroup")
-	if err := os.MkdirAll(want, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(want, "memory"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if got := resolveHostCgroupRoot("//" + host + "//"); got != want {
@@ -97,6 +97,25 @@ func TestResolveHostCgroupRootCachesAndNormalizesPrefix(t *testing.T) {
 	emptyHost := t.TempDir()
 	if got := resolveHostCgroupRoot(emptyHost); got != "" {
 		t.Fatalf("resolveHostCgroupRoot(emptyHost) = %q, want empty", got)
+	}
+	// Empty mount-point directory must not shadow a working local /sys/fs/cgroup.
+	emptyMountDirHost := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(emptyMountDirHost, "sys", "fs", "cgroup"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveHostCgroupRoot(emptyMountDirHost); got != "" {
+		t.Fatalf("resolveHostCgroupRoot(emptyMountDirHost) = %q, want empty", got)
+	}
+	// Regular file at /sys/fs/cgroup must also be rejected.
+	fileHost := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(fileHost, "sys", "fs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fileHost, "sys", "fs", "cgroup"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveHostCgroupRoot(fileHost); got != "" {
+		t.Fatalf("resolveHostCgroupRoot(fileHost) = %q, want empty", got)
 	}
 	for _, invalid := range []string{"", "/", "relative/prefix"} {
 		if got := resolveHostCgroupRoot(invalid); got != "" {
@@ -135,11 +154,30 @@ func TestRootPrefersHostMountPrefix(t *testing.T) {
 	})
 	host := t.TempDir()
 	want := filepath.Join(host, "sys", "fs", "cgroup")
-	if err := os.MkdirAll(want, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(want, "memory"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOST_MOUNT_PREFIX", host)
 	if got := Root(); got != want {
 		t.Fatalf("Root() = %q, want %q", got, want)
+	}
+
+	// Empty mount-point directory under HOST_MOUNT_PREFIX falls back to default.
+	emptyHost := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(emptyHost, "sys", "fs", "cgroup"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOST_MOUNT_PREFIX", emptyHost)
+	if got := Root(); got != defaultCgroupRoot {
+		t.Fatalf("Root() with empty mount dir = %q, want %q", got, defaultCgroupRoot)
+	}
+
+	// Explicit RootfsDefaultPath override takes precedence over HOST_MOUNT_PREFIX.
+	oldRoot := RootfsDefaultPath
+	RootfsDefaultPath = "/custom/cgroup"
+	t.Cleanup(func() { RootfsDefaultPath = oldRoot })
+	t.Setenv("HOST_MOUNT_PREFIX", host)
+	if got := Root(); got != "/custom/cgroup" {
+		t.Fatalf("Root() with custom RootfsDefaultPath = %q, want /custom/cgroup", got)
 	}
 }

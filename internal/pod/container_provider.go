@@ -27,6 +27,8 @@ import (
 
 	dockerclient "github.com/docker/docker/client"
 	k8sremote "k8s.io/cri-client/pkg"
+
+	"github.com/ccfos/huatuo/internal/log"
 )
 
 // containerProvider identifies the container runtime in use on the node.
@@ -199,9 +201,27 @@ func dockerHost() string {
 }
 
 func initContainerdProviderEnv() error {
+	stateDir, criErr := containerdStateDirFromCRI()
+	if criErr != nil {
+		// Older Kubernetes (< 1.27) lacks containerRuntimeEndpoint in /configz,
+		// and containerd 1.4/1.5 only serves CRI v1alpha2 (returning Unimplemented
+		// for CRI v1). Fall back to probing known containerd task directories.
+		stateDir = discoverContainerdStateDir()
+		if stateDir == "" {
+			return criErr
+		}
+		log.WithError(criErr).Warnf("CRI v1 status unavailable; using discovered containerd state dir %q", stateDir)
+	}
+
+	containerdStateDir = stateDir
+	currContainerProvider = containerProviderContainerd
+	return nil
+}
+
+func containerdStateDirFromCRI() (string, error) {
 	client, err := k8sremote.NewRemoteRuntimeService(runtimeEndpointOnHost(kubeletRuntimeEndpoint), 5*time.Second, nil, nil)
 	if err != nil {
-		return fmt.Errorf("create containerd client: %w", err)
+		return "", fmt.Errorf("create containerd client: %w", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -209,17 +229,27 @@ func initContainerdProviderEnv() error {
 
 	status, err := client.Status(ctx, true)
 	if err != nil {
-		return fmt.Errorf("get containerd status: %w", err)
+		return "", fmt.Errorf("get containerd status: %w", err)
 	}
 
 	config := struct {
 		StateDir string `json:"stateDir"`
 	}{}
 	if err := json.Unmarshal([]byte(status.Info["config"]), &config); err != nil {
-		return fmt.Errorf("unmarshal containerd config: %w", err)
+		return "", fmt.Errorf("unmarshal containerd config: %w", err)
 	}
 
-	containerdStateDir = path.Dir(config.StateDir)
-	currContainerProvider = containerProviderContainerd
-	return nil
+	return path.Dir(config.StateDir), nil
+}
+
+func discoverContainerdStateDir() string {
+	for _, dir := range containerdStateDirs {
+		for _, candidate := range hostPathCandidates(dir) {
+			tasksDir := filepath.Join(candidate, "io.containerd.runtime.v2.task", "k8s.io")
+			if fi, err := os.Stat(tasksDir); err == nil && fi.IsDir() {
+				return dir
+			}
+		}
+	}
+	return ""
 }

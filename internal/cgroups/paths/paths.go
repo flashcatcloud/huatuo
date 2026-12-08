@@ -78,8 +78,10 @@ func resolveHostCgroupRoot(rawPrefix string) string {
 	}
 	candidate := filepath.Join(prefix, defaultCgroupRoot)
 	resolved := ""
-	if _, err := os.Stat(candidate); err == nil {
-		resolved = candidate
+	if fi, err := os.Stat(candidate); err == nil && fi.IsDir() {
+		if entries, err := os.ReadDir(candidate); err == nil && len(entries) > 0 {
+			resolved = candidate
+		}
 	}
 	cachedPrefix = prefix
 	cachedHostRoot = resolved

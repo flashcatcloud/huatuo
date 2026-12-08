@@ -259,3 +259,61 @@ func TestDockerHostResolvesAbsoluteSymlinkUnderHostPrefix(t *testing.T) {
 		t.Fatalf("excessive symlink chain resolved to %q, want original unprefixed path without escaping", got)
 	}
 }
+
+func TestInitContainerdProviderEnvFallsBackToDiscoveredStateDir(t *testing.T) {
+	host := t.TempDir()
+	stateRel := "/run/k3s/containerd"
+	tasksDir := filepath.Join(host, stateRel, "io.containerd.runtime.v2.task", "k8s.io")
+	if err := os.MkdirAll(tasksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOST_MOUNT_PREFIX", host)
+
+	oldEndpoint := kubeletRuntimeEndpoint
+	kubeletRuntimeEndpoint = "unix://" + filepath.Join(t.TempDir(), "missing.sock")
+	t.Cleanup(func() { kubeletRuntimeEndpoint = oldEndpoint })
+
+	oldDirs := containerdStateDirs
+	containerdStateDirs = []string{"/run/nonexistent-containerd", stateRel}
+	t.Cleanup(func() { containerdStateDirs = oldDirs })
+
+	initMu.Lock()
+	savedProvider, savedState := currContainerProvider, containerdStateDir
+	currContainerProvider, containerdStateDir = containerProviderNoop, ""
+	initMu.Unlock()
+	t.Cleanup(func() {
+		initMu.Lock()
+		currContainerProvider, containerdStateDir = savedProvider, savedState
+		initMu.Unlock()
+	})
+
+	if err := initContainerdProviderEnv(); err != nil {
+		t.Fatalf("initContainerdProviderEnv() error = %v, want fallback success", err)
+	}
+	if currContainerProvider != containerProviderContainerd {
+		t.Fatalf("currContainerProvider = %q, want %q", currContainerProvider, containerProviderContainerd)
+	}
+	if containerdStateDir != stateRel {
+		t.Fatalf("containerdStateDir = %q, want %q", containerdStateDir, stateRel)
+	}
+
+	// Non-directory file at k8s.io and missing dirs must be skipped and return criErr.
+	fileHost := t.TempDir()
+	fileTasksParent := filepath.Join(fileHost, stateRel, "io.containerd.runtime.v2.task")
+	if err := os.MkdirAll(fileTasksParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fileTasksParent, "k8s.io"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOST_MOUNT_PREFIX", fileHost)
+	initMu.Lock()
+	currContainerProvider, containerdStateDir = containerProviderNoop, ""
+	initMu.Unlock()
+	if err := initContainerdProviderEnv(); err == nil {
+		t.Fatal("initContainerdProviderEnv() = nil, want CRI error when no valid task dir exists")
+	}
+	if currContainerProvider != containerProviderNoop || containerdStateDir != "" {
+		t.Fatalf("failed fallback mutated state: provider=%q stateDir=%q", currContainerProvider, containerdStateDir)
+	}
+}

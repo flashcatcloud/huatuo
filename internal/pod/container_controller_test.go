@@ -17,6 +17,8 @@ package pod
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -421,7 +423,7 @@ func TestInitContainerProducerFallsBackWithoutCgroupCSS(t *testing.T) {
 	initKubeletPodListPort = func(context.Context, *ManagerCtx) error { return nil }
 	initKubeletConfig = func(*ManagerCtx) error { return nil }
 	initContainerCgroupCSS = func() error {
-		return errors.New("load kernel BTF: open /sys/kernel/btf/vmlinux: no such file or directory")
+		return fmt.Errorf("%w: load kernel BTF: %w", errCgroupCSSUnsupported, os.ErrNotExist)
 	}
 
 	id := strings.Repeat("c", 64)
@@ -441,6 +443,78 @@ func TestInitContainerProducerFallsBackWithoutCgroupCSS(t *testing.T) {
 
 	sub := subscribeForTest(t, store)
 	waitContainerViewForTest(t, sub, 1)
+	// Releasing without CSS ownership must be a safe no-op.
+	containerCgroupCssRelease()
+}
+
+func TestInitContainerProducerPropagatesTransientAndMissingArtifactCSSErrors(t *testing.T) {
+	origPort, origCfg, origCSS := initKubeletPodListPort, initKubeletConfig, initContainerCgroupCSS
+	t.Cleanup(func() {
+		initKubeletPodListPort = origPort
+		initKubeletConfig = origCfg
+		initContainerCgroupCSS = origCSS
+	})
+
+	initKubeletPodListPort = func(context.Context, *ManagerCtx) error { return nil }
+	initKubeletConfig = func(*ManagerCtx) error { return nil }
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "missing_bpf_artifact", err: fmt.Errorf("load bpf: %w", os.ErrNotExist)},
+		{name: "transient_perf_error", err: errors.New("temporary perf buffer exhaustion")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initContainerCgroupCSS = func() error { return tc.err }
+			if err := initContainerProducer(t.Context(), &ManagerCtx{}); !errors.Is(err, tc.err) {
+				t.Fatalf("got err=%v, want %v", err, tc.err)
+			}
+		})
+	}
+}
+
+func TestContainerControllerRecoversExhaustedReadinessOnPeriodicResync(t *testing.T) {
+	useContainerdForTest(t)
+	healthy := strings.Repeat("e", 64)
+	id := strings.Repeat("d", 64)
+	store := newContainerStore()
+	c := newContainerController(store)
+	c.resyncInterval = 25 * time.Millisecond
+	c.fetch = func(context.Context) (corev1.PodList, error) {
+		return runningPodListForTest(healthy, id), nil
+	}
+	var mu sync.Mutex
+	attempts := 0
+	healthyAttempts := 0
+	c.resolve = func(cid string, _ *corev1.Container, _ *corev1.ContainerStatus, _ *corev1.Pod) (*containerRecord, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if cid == healthy {
+			healthyAttempts++
+			return containerRecordForTest(cid), nil
+		}
+		attempts++
+		if attempts <= 3 {
+			return nil, errors.New("init pid not ready")
+		}
+		return containerRecordForTest(cid), nil
+	}
+	c.start()
+	t.Cleanup(func() { c.cancel(); <-c.done })
+
+	sub := subscribeForTest(t, store)
+	waitContainerViewForTest(t, sub, 2)
+	mu.Lock()
+	gotAttempts := attempts
+	gotHealthy := healthyAttempts
+	mu.Unlock()
+	if gotAttempts < 4 {
+		t.Fatalf("expected recovery after 3 failed attempts, got %d", gotAttempts)
+	}
+	if gotHealthy != 1 {
+		t.Fatalf("expected healthy sibling to be resolved once, got %d", gotHealthy)
+	}
 }
 
 func TestInitContainerProducerPropagatesKubeletErrors(t *testing.T) {

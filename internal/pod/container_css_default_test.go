@@ -17,17 +17,20 @@ package pod
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/ccfos/huatuo/internal/bpf"
 	"github.com/ccfos/huatuo/internal/bpf/abi"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
 )
 
@@ -270,5 +273,27 @@ func TestCgroupReaderRecoversAndStops(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("reader did not stop")
+	}
+}
+
+func TestIsUnsupportedCgroupBPFError(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "ebpf_not_supported", err: fmt.Errorf("load bpf: %w", ebpf.ErrNotSupported), want: true},
+		{name: "enosys", err: fmt.Errorf("load bpf: %w", syscall.ENOSYS), want: true},
+		{name: "eopnotsupp", err: fmt.Errorf("attach: %w", syscall.EOPNOTSUPP), want: true},
+		{name: "missing_bpf_object", err: fmt.Errorf("load bpf: %w", os.ErrNotExist), want: false},
+		{name: "transient_error", err: errors.New("temporary perf ring failure"), want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isUnsupportedCgroupBPFError(tc.err); got != tc.want {
+				t.Fatalf("isUnsupportedCgroupBPFError(%v) = %t, want %t", tc.err, got, tc.want)
+			}
+		})
 	}
 }
