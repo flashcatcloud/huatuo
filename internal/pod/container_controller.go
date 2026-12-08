@@ -236,19 +236,7 @@ func (c *containerController) run(ctx context.Context) {
 				}
 				initialized = true
 			}
-			c.mu.Lock()
-			hints, full := c.hints, c.full
-			c.hints, c.full = make(map[string]bool), false
-			c.mu.Unlock()
-			if periodicResync && !full && len(hints) == 0 {
-				// Without CSS hints, probe previously-exhausted containers once
-				// per periodic resync so transient runtime/procfs failures can recover.
-				for _, pending := range c.retries {
-					if pending.attempts >= 3 && !pending.awaitingCreation && !pending.awaitingRemoval {
-						pending.attempts = 2
-					}
-				}
-			}
+			hints, full := c.takeRefreshRequest(periodicResync)
 			snapshot, err, retry := c.refresh(ctx, hints, full)
 			if ctx.Err() != nil {
 				return
@@ -271,6 +259,24 @@ func (c *containerController) run(ctx context.Context) {
 			timer.Reset(next)
 		}
 	}
+}
+
+// takeRefreshRequest drains pending hints. A periodic resync without hints
+// re-arms one probe for exhausted readiness retries, because no CSS event will
+// arrive to recover them on kernels without BTF.
+func (c *containerController) takeRefreshRequest(periodic bool) (map[string]bool, bool) {
+	c.mu.Lock()
+	hints, full := c.hints, c.full
+	c.hints, c.full = make(map[string]bool), false
+	c.mu.Unlock()
+	if periodic && !full && len(hints) == 0 {
+		for _, pending := range c.retries {
+			if pending.attempts >= 3 && !pending.awaitingCreation && !pending.awaitingRemoval {
+				pending.attempts = 2
+			}
+		}
+	}
+	return hints, full
 }
 
 // refresh retries unresolved instances without re-resolving healthy records.

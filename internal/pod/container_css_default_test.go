@@ -297,3 +297,76 @@ func TestIsUnsupportedCgroupBPFError(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadCgroupSubSysIDsClassifiesMissingBTF(t *testing.T) {
+	oldPath := kernelBTFPath
+	t.Cleanup(func() { kernelBTFPath = oldPath })
+
+	kernelBTFPath = filepath.Join(t.TempDir(), "vmlinux")
+	err := loadCgroupSubSysIDs()
+	if !errors.Is(err, errCgroupCSSUnsupported) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing BTF: err = %v, want errCgroupCSSUnsupported wrapping os.ErrNotExist", err)
+	}
+
+	// A present but unreadable BTF blob is a real fault, not missing kernel support.
+	if err := os.WriteFile(kernelBTFPath, []byte("not btf"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := loadCgroupSubSysIDs(); err == nil || errors.Is(err, errCgroupCSSUnsupported) {
+		t.Fatalf("corrupt BTF: err = %v, want a non-unsupported error", err)
+	}
+}
+
+func TestContainerCgroupCssInitClassifiesBPFErrors(t *testing.T) {
+	oldStart, oldSync := startCgroupCSSEventSync, syncExistingCgroupCSS
+	cgroupSubSysInitMu.Lock()
+	oldIDs := cgroupCssID2SubSysNameMap
+	// Non-empty map skips BTF loading so only the BPF stages are exercised.
+	cgroupCssID2SubSysNameMap = map[int]string{0: "cpu"}
+	cgroupSubSysInitMu.Unlock()
+	t.Cleanup(func() {
+		startCgroupCSSEventSync, syncExistingCgroupCSS = oldStart, oldSync
+		cgroupSubSysInitMu.Lock()
+		cgroupCssID2SubSysNameMap = oldIDs
+		cgroupSubSysInitMu.Unlock()
+		cgroupPodLifecycleMu.Lock()
+		cgroupPodLifecycleOwned = false
+		cgroupPodLifecycleMu.Unlock()
+	})
+
+	transient := errors.New("perf ring allocation failed")
+	for _, tc := range []struct {
+		name            string
+		startErr        error
+		syncErr         error
+		wantUnsupported bool
+	}{
+		{name: "event_sync_not_supported", startErr: fmt.Errorf("load bpf: %w", ebpf.ErrNotSupported), wantUnsupported: true},
+		{name: "event_sync_transient", startErr: transient},
+		{name: "event_sync_missing_object", startErr: fmt.Errorf("load bpf: %w", os.ErrNotExist)},
+		{name: "existing_sync_enosys", syncErr: fmt.Errorf("attach: %w", syscall.ENOSYS), wantUnsupported: true},
+		{name: "existing_sync_transient", syncErr: transient},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			startCgroupCSSEventSync = func() error { return tc.startErr }
+			syncExistingCgroupCSS = func() error { return tc.syncErr }
+			cgroupPodLifecycleMu.Lock()
+			cgroupPodLifecycleOwned = false
+			cgroupPodLifecycleMu.Unlock()
+
+			err := containerCgroupCssInit()
+			if err == nil {
+				t.Fatal("containerCgroupCssInit() = nil, want error")
+			}
+			if got := errors.Is(err, errCgroupCSSUnsupported); got != tc.wantUnsupported {
+				t.Fatalf("errors.Is(%v, errCgroupCSSUnsupported) = %t, want %t", err, got, tc.wantUnsupported)
+			}
+			cgroupPodLifecycleMu.Lock()
+			owned := cgroupPodLifecycleOwned
+			cgroupPodLifecycleMu.Unlock()
+			if owned {
+				t.Fatal("failed init marked CSS lifecycle as owned")
+			}
+		})
+	}
+}

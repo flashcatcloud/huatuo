@@ -205,12 +205,14 @@ func initContainerdProviderEnv() error {
 	if criErr != nil {
 		// Older Kubernetes (< 1.27) lacks containerRuntimeEndpoint in /configz,
 		// and containerd 1.4/1.5 only serves CRI v1alpha2 (returning Unimplemented
-		// for CRI v1). Fall back to probing known containerd task directories.
-		stateDir = discoverContainerdStateDir()
-		if stateDir == "" {
+		// for CRI v1). Fall back to the known containerd task directories.
+		if !hasContainerdTaskDir() {
 			return criErr
 		}
-		log.WithError(criErr).Warnf("CRI v1 status unavailable; using discovered containerd state dir %q", stateDir)
+		// Keep stateDir empty so lookups scan every known state dir instead of
+		// pinning one when several containerd instances coexist on the host.
+		stateDir = ""
+		log.WithError(criErr).Warn("CRI v1 status unavailable; scanning known containerd state dirs")
 	}
 
 	containerdStateDir = stateDir
@@ -242,14 +244,14 @@ func containerdStateDirFromCRI() (string, error) {
 	return path.Dir(config.StateDir), nil
 }
 
-func discoverContainerdStateDir() string {
+func hasContainerdTaskDir() bool {
 	for _, dir := range containerdStateDirs {
 		for _, candidate := range hostPathCandidates(dir) {
 			tasksDir := filepath.Join(candidate, "io.containerd.runtime.v2.task", "k8s.io")
 			if fi, err := os.Stat(tasksDir); err == nil && fi.IsDir() {
-				return dir
+				return true
 			}
 		}
 	}
-	return ""
+	return false
 }

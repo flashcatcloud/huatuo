@@ -540,3 +540,63 @@ func TestInitContainerProducerPropagatesKubeletErrors(t *testing.T) {
 		t.Fatalf("got err=%v, want %v", err, wantCfgErr)
 	}
 }
+
+func TestTakeRefreshRequestRearmsOnlyExhaustedReadiness(t *testing.T) {
+	exhausted, removing, creating, fresh := "a", "b", "c", "d"
+	newRetries := func() map[string]*containerRefreshRetry {
+		return map[string]*containerRefreshRetry{
+			exhausted: {attempts: 3},
+			removing:  {attempts: 3, awaitingRemoval: true},
+			creating:  {attempts: 3, awaitingCreation: true},
+			fresh:     {attempts: 1},
+		}
+	}
+	attemptsOf := func(c *containerController) map[string]int {
+		got := make(map[string]int, len(c.retries))
+		for id, r := range c.retries {
+			got[id] = r.attempts
+		}
+		return got
+	}
+
+	c := newContainerController(newTestContainerStore())
+
+	c.full, c.retries = false, newRetries()
+	if hints, full := c.takeRefreshRequest(true); full || len(hints) != 0 {
+		t.Fatalf("periodic drain: hints=%v full=%t", hints, full)
+	}
+	if got := attemptsOf(c); got[exhausted] != 2 || got[removing] != 3 || got[creating] != 3 || got[fresh] != 1 {
+		t.Fatalf("periodic resync: attempts=%v, want only %q re-armed to 2", got, exhausted)
+	}
+
+	// A hint-driven round must not re-arm unrelated exhausted entries.
+	c.retries = newRetries()
+	c.request("e", false)
+	if hints, _ := c.takeRefreshRequest(true); len(hints) != 1 {
+		t.Fatalf("hint round: hints=%v, want exactly the hinted container", hints)
+	} else if _, ok := hints["e"]; !ok {
+		t.Fatalf("hint round: hints=%v, want container %q", hints, "e")
+	}
+	if got := attemptsOf(c); got[exhausted] != 3 {
+		t.Fatalf("hint round: attempts=%v, want %q to stay exhausted", got, exhausted)
+	}
+
+	// A full refresh clears retries itself; the drain must not touch them.
+	c.retries = newRetries()
+	c.mu.Lock()
+	c.full = true
+	c.mu.Unlock()
+	if _, full := c.takeRefreshRequest(true); !full {
+		t.Fatal("full flag was not drained")
+	}
+	if got := attemptsOf(c); got[exhausted] != 3 {
+		t.Fatalf("full round: attempts=%v, want %q unchanged", got, exhausted)
+	}
+
+	// Fast-retry rounds (not periodic) never re-arm.
+	c.retries = newRetries()
+	c.takeRefreshRequest(false)
+	if got := attemptsOf(c); got[exhausted] != 3 {
+		t.Fatalf("non-periodic round: attempts=%v, want %q unchanged", got, exhausted)
+	}
+}
