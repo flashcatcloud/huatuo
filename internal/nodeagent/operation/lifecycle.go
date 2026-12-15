@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ccfos/huatuo/internal/log"
@@ -27,6 +28,7 @@ const (
 	messageExecutionStartFailed = "execution did not start"
 	messageLaunchTimeout        = "execution launch timed out"
 	messageExecutionFailed      = "execution failed"
+	messageExecutionTimeout     = "execution timed out"
 	messageExecutionStopFailed  = "execution could not be stopped"
 	messageFinalizationFailed   = "execution finalization failed"
 	messageFinalizationTimeout  = "execution finalization timed out"
@@ -73,12 +75,22 @@ func (m *Manager) runOperation(managed *managedOperation) {
 		action = m.prepareStopLocked(managed)
 	}
 	m.mu.Unlock()
+	var execTimer *time.Timer
+	if managed.executionTimeout > 0 && action == nil {
+		execTimer = time.AfterFunc(managed.executionTimeout, func() {
+			m.timeoutOperation(managed)
+		})
+	}
 	m.startStop(action)
 
 	waitErr := runtime.executor.Wait()
+	if execTimer != nil {
+		execTimer.Stop()
+	}
 	m.mu.Lock()
 	managed.isFinalizing = true
 	stopRequested = managed.state.Status == StatusStopping
+	timedOut := managed.isTimedOut
 	stopStarted := runtime.isStopStarted
 	m.mu.Unlock()
 
@@ -99,7 +111,7 @@ func (m *Manager) runOperation(managed *managedOperation) {
 	finalizeContextErr := finalizeCtx.Err()
 	cancelFinalize()
 
-	failure, terminalOutcome := classifyExecution(stopRequested, waitErr, stopErr)
+	failure, terminalOutcome := classifyExecution(stopRequested, timedOut, waitErr, stopErr)
 	finalizeFailure := classifyFinalization(finalizeErr, finalizeContextErr)
 	if failure == nil {
 		failure = finalizeFailure
@@ -148,7 +160,32 @@ func (m *Manager) finishStartFailure(
 	m.logFailure(requestID, kind, failure)
 }
 
-func classifyExecution(stopRequested bool, waitErr, stopErr error) (*lifecycleFailure, Outcome) {
+func (m *Manager) timeoutOperation(managed *managedOperation) {
+	m.mu.Lock()
+	if managed.isFinalizing || managed.state.Status != StatusRunning {
+		m.mu.Unlock()
+		return
+	}
+	managed.isTimedOut = true
+	managed.state.Status = StatusStopping
+	action := m.prepareStopLocked(managed)
+	m.mu.Unlock()
+	m.startStop(action)
+}
+
+func classifyExecution(stopRequested, timedOut bool, waitErr, stopErr error) (*lifecycleFailure, Outcome) {
+	if timedOut {
+		err := context.DeadlineExceeded
+		if stopErr != nil {
+			err = errors.Join(err, stopErr)
+		}
+		return &lifecycleFailure{
+			reason:  FailureReasonExecutionTimeout,
+			message: messageExecutionTimeout,
+			phase:   "execution",
+			err:     err,
+		}, OutcomeFailed
+	}
 	if stopRequested {
 		if stopErr != nil {
 			if waitErr != nil && !errors.Is(waitErr, ErrStopped) {

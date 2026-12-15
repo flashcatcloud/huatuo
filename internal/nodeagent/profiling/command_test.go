@@ -144,3 +144,25 @@ func TestBuildCommandPassesSharedToolDir(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildCommandOptionalFreq(t *testing.T) {
+	config := testProfilingConfig(t)
+	request := testProfilingRequest()
+	command, err := buildCommand(request, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(command.Args, "--freq") {
+		t.Fatalf("unexpected --freq in default command args: %v", command.Args)
+	}
+
+	request.Freq = 19
+	command, err = buildCommand(request, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := slices.Index(command.Args, "--freq")
+	if idx == -1 || idx+1 >= len(command.Args) || command.Args[idx+1] != "19" {
+		t.Fatalf("command args = %v, want --freq 19", command.Args)
+	}
+}

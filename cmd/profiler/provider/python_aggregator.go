@@ -120,13 +120,17 @@ func (a *pythonAggregator) Snapshot(pctx *pcontext.ProfilerContext) (any, error)
 		return nil, fmt.Errorf("failed to marshal sample output: %w", err)
 	}
 
+	sampleRate := a.sampleRate
+	if pctx.Freq > 0 {
+		sampleRate = int64(pctx.Freq)
+	}
 	pprofData, err := profiler.ParseRawData(
 		&profiler.ParseInput{
 			StartTime:    a.startedAt,
 			ProfileType:  profiler.ProfileTypeCpuSample,
 			ProfilerName: "python-cpu",
 			Data:         data,
-			Opt:          &profiler.ParseOption{SampleRate: a.sampleRate},
+			Opt:          &profiler.ParseOption{SampleRate: sampleRate},
 			PID:          pctx.PID(),
 		},
 	)

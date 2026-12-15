@@ -32,10 +32,12 @@ type executionRuntime struct {
 }
 
 type managedOperation struct {
-	state        Operation
-	execution    *executionRuntime
-	isFinalizing bool
-	expiresAt    time.Time
+	state            Operation
+	execution        *executionRuntime
+	executionTimeout time.Duration
+	isTimedOut       bool
+	isFinalizing     bool
+	expiresAt        time.Time
 }
 
 type stopAction struct {
@@ -122,7 +124,8 @@ func (m *Manager) Start(request StartRequest) (operation *Operation, created boo
 			Status:    StatusPending,
 			CreatedAt: now,
 		},
-		execution: runtime,
+		execution:        runtime,
+		executionTimeout: request.ExecutionTimeout,
 	}
 	m.operations[request.RequestID] = managed
 	m.activeCount++

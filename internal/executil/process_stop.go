@@ -96,7 +96,11 @@ func (p *Process) Close() error {
 }
 
 func (p *Process) stopProcessGroup(ctx context.Context) error {
-	gracefulErr := p.signalProcessGroup(syscall.SIGTERM)
+	sig := p.spec.StopSignal
+	if sig == 0 {
+		sig = syscall.SIGTERM
+	}
+	gracefulErr := p.signalProcessGroup(sig)
 	if gracefulErr != nil {
 		forceErr := p.forceStopAndWait()
 		if forceErr != nil {

@@ -65,6 +65,9 @@ func buildCommand(request *StartRequest, config *Config) (executil.Spec, error) 
 	if request.Spec.BinaryMatchPath != "" {
 		args = append(args, "--binary-match-path", request.Spec.BinaryMatchPath)
 	}
+	if request.Freq > 0 {
+		args = append(args, "--freq", strconv.Itoa(request.Freq))
+	}
 
 	return executil.Spec{
 		Path:           config.ProfilerPath,

@@ -228,3 +228,72 @@ if [ "$last" = 456 ]; then echo denied >&2; exit 7; fi`, 1))
 	p := &pythonCPUProfiler{duration: 1, freq: 99, toolPath: dir, pids: []int{123, 456}}
 	require.ErrorContains(t, p.ReadDataLoop(t.Context(), func(any) { t.Fatal("empty output enqueued") }), "PID[456]")
 }
+
+func TestEffectivePythonFreq(t *testing.T) {
+	cases := []struct {
+		name        string
+		baseFreq    int
+		explicit    bool
+		targetProcs int
+		availCores  float64
+		want        int
+	}{
+		{"2C single process keeps default", 99, false, 1, 2, 99},
+		{"2C two processes keeps default", 99, false, 2, 2, 99},
+		{"2C four processes scales to 49", 99, false, 4, 2, 49},
+		{"2C ten processes floors at 19", 99, false, 10, 2, 19},
+		{"4C ten processes scales to 39", 99, false, 10, 4, 39},
+		{"16C host ten processes keeps default", 99, false, 10, 16, 99},
+		{"500m single process scales to 49", 99, false, 1, 0.5, 49},
+		{"explicit freq is never scaled", 99, true, 10, 2, 99},
+		{"already below floor stays as-is", 10, false, 10, 2, 10},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, effectivePythonFreq(tc.baseFreq, tc.explicit, tc.targetProcs, tc.availCores))
+		})
+	}
+}
+
+func TestParseCgroupCPUQuota(t *testing.T) {
+	cores, ok := parseCgroupV2CPUMax("200000 100000")
+	require.True(t, ok)
+	require.InDelta(t, 2.0, cores, 0.001)
+
+	_, ok = parseCgroupV2CPUMax("max 100000")
+	require.False(t, ok)
+
+	cores, ok = parseCgroupV1CPUQuota("200000", "100000")
+	require.True(t, ok)
+	require.InDelta(t, 2.0, cores, 0.001)
+
+	_, ok = parseCgroupV1CPUQuota("-1", "100000")
+	require.False(t, ok)
+}
+
+func TestPythonWallClockSIGINTRetainsFlushedSamples(t *testing.T) {
+	dir := writeFakePySpy(t, "", 0)
+	path := filepath.Join(dir, "py-spy")
+	script := `#!/bin/sh
+set -eu
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+trap 'printf "foo (app.py:1) 5\n" > "$out"; echo "py-spy> Wrote raw flamegraph data. Samples: 5 Errors: 0"; exit 0' INT
+echo "py-spy> 1.50s behind in sampling, results may be inaccurate. Try reducing the sampling rate"
+sleep 30 &
+wait $!
+`
+	require.NoError(t, os.WriteFile(path, []byte(script), 0o700))
+
+	p := &pythonCPUProfiler{duration: 1, freq: 99, toolPath: dir, pids: []int{123}}
+	var got []profiler.SampleOutput
+	err := p.ReadDataLoop(t.Context(), func(v any) {
+		got = append(got, v.(profiler.SampleOutput))
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Contains(t, got[0].Output, "foo (app.py:1) 5")
+}

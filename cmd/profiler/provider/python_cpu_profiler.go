@@ -17,14 +17,20 @@ package provider
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/ccfos/huatuo/internal/executil"
+	"github.com/ccfos/huatuo/internal/log"
 	"github.com/ccfos/huatuo/internal/process"
 	"github.com/ccfos/huatuo/internal/profiler"
 	"github.com/ccfos/huatuo/internal/profiler/aggregator"
@@ -61,6 +67,72 @@ func (p *pythonCPUProfiler) NewAggregator(pctx *pcontext.ProfilerContext) (aggre
 	return newPythonCPUAggregator(pctx)
 }
 
+const (
+	minAdaptivePythonFreq = 19
+	pySpyWallClockSlack   = 3 * time.Second
+	pySpyStopGracePeriod  = 10 * time.Second
+)
+
+func effectivePythonFreq(baseFreq int, explicit bool, targetProcs int, availCores float64) int {
+	if explicit || targetProcs <= 0 || baseFreq <= minAdaptivePythonFreq || availCores <= 0 {
+		return baseFreq
+	}
+	scaled := int(float64(baseFreq) * availCores / float64(targetProcs))
+	if scaled >= baseFreq {
+		return baseFreq
+	}
+	if scaled < minAdaptivePythonFreq {
+		return minAdaptivePythonFreq
+	}
+	return scaled
+}
+
+func availableCPUCores() float64 {
+	if cores, ok := parseCgroupV2CPUMax(readTrimmedFile("/sys/fs/cgroup/cpu.max")); ok {
+		return cores
+	}
+	if cores, ok := parseCgroupV1CPUQuota(
+		readTrimmedFile("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
+		readTrimmedFile("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
+	); ok {
+		return cores
+	}
+	return float64(runtime.NumCPU())
+}
+
+func readTrimmedFile(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func parseCgroupV2CPUMax(raw string) (float64, bool) {
+	fields := strings.Fields(raw)
+	if len(fields) != 2 || fields[0] == "max" {
+		return 0, false
+	}
+	quota, err1 := strconv.ParseFloat(fields[0], 64)
+	period, err2 := strconv.ParseFloat(fields[1], 64)
+	if err1 != nil || err2 != nil || quota <= 0 || period <= 0 {
+		return 0, false
+	}
+	return quota / period, true
+}
+
+func parseCgroupV1CPUQuota(quotaRaw, periodRaw string) (float64, bool) {
+	if quotaRaw == "" || periodRaw == "" {
+		return 0, false
+	}
+	quota, err1 := strconv.ParseFloat(quotaRaw, 64)
+	period, err2 := strconv.ParseFloat(periodRaw, 64)
+	if err1 != nil || err2 != nil || quota <= 0 || period <= 0 {
+		return 0, false
+	}
+	return quota / period, true
+}
+
 func (p *pythonCPUProfiler) Start(pctx *pcontext.ProfilerContext) error {
 	if err := toolpath.Validate(profiling.LanguagePython, pctx.ToolDir); err != nil {
 		return err
@@ -70,7 +142,6 @@ func (p *pythonCPUProfiler) Start(pctx *pcontext.ProfilerContext) error {
 	}
 
 	p.duration = pctx.Duration
-	p.freq = pctx.Freq
 	p.toolPath = pctx.ToolDir
 
 	pids, err := resolvePythonPids(pctx)
@@ -80,6 +151,7 @@ func (p *pythonCPUProfiler) Start(pctx *pcontext.ProfilerContext) error {
 	if err := validateResolvedPIDs("Python", pids); err != nil {
 		return err
 	}
+	totalProcs := len(pids)
 	if len(pctx.PIDs) > 0 {
 		if err := validateProcessExecutables("Python", "python", pids); err != nil {
 			return err
@@ -96,6 +168,13 @@ func (p *pythonCPUProfiler) Start(pctx *pcontext.ProfilerContext) error {
 		return err
 	}
 
+	availCores := availableCPUCores()
+	effectiveFreq := effectivePythonFreq(pctx.Freq, pctx.FreqExplicit, totalProcs, availCores)
+	if effectiveFreq != pctx.Freq {
+		log.Infof("python cpu profiler: scaled default freq from %dHz to %dHz for %d target processes (availCores=%.2f)", pctx.Freq, effectiveFreq, totalProcs, availCores)
+		pctx.Freq = effectiveFreq
+	}
+	p.freq = effectiveFreq
 	p.pids = pids
 
 	return nil
@@ -191,13 +270,36 @@ func runPySpy(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			runCtx := ctx
+			var cancel context.CancelFunc
+			if dur > 0 {
+				runCtx, cancel = context.WithTimeout(ctx, time.Duration(dur)*time.Second+pySpyWallClockSlack)
+				defer cancel()
+			}
 			result := &profilerexec.Result{PID: pid, Command: pyspyBin}
-			output, err := executil.Run(ctx, executil.Spec{Path: pyspyBin, MaxStdoutBytes: 4096, MaxStderrBytes: 4096},
+			output, err := executil.Run(runCtx, executil.Spec{
+				Path:            pyspyBin,
+				StopSignal:      syscall.SIGINT,
+				StopGracePeriod: pySpyStopGracePeriod,
+				MaxStdoutBytes:  4096,
+				MaxStderrBytes:  4096,
+			},
 				executil.WithMemfdOutput(16<<20, func(outputPath string) []string {
 					return buildPySpyArgs(pid, durStr, freqStr, outputPath)
 				}))
-			result.Err = err
 			result.Diagnostics = append(append(output.Stdout, '\n'), output.Stderr...)
+			if bytes.Contains(result.Diagnostics, []byte("behind in sampling")) {
+				log.Warnf("python cpu profiler: py-spy PID[%d] fell behind in sampling (freq=%dHz, duration=%ds)", pid, freq, dur)
+			}
+			// py-spy exits on sample count (duration * rate), not wall-clock time.
+			// When CPU-throttled, SIGINT at the wall-clock deadline lets py-spy flush
+			// collected samples and exit cleanly instead of stretching past callers' timeouts.
+			if errors.Is(err, executil.ErrRunTimeout) && ctx.Err() == nil &&
+				(len(bytes.TrimSpace(output.Memfd)) > 0 || pythonEmptySuccess(result.Diagnostics)) {
+				log.Warnf("python cpu profiler: py-spy PID[%d] reached wall-clock limit (%ds), kept flushed samples via SIGINT", pid, dur)
+				err = nil
+			}
+			result.Err = err
 			if err == nil {
 				result.Output = output.Memfd
 			}

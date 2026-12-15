@@ -41,6 +41,7 @@ type ProfilerContext struct {
 
 	PIDs                 []int
 	Freq                 int
+	FreqExplicit         bool
 	Duration             int
 	MaxProfilerProcesses int
 	AggrInterval         int
@@ -161,6 +162,7 @@ func NewProfilerContext(cliCtx *cli.Context, logBuf *bytes.Buffer) (*ProfilerCon
 
 		PIDs:                 pids,
 		Freq:                 cliCtx.Int("freq"),
+		FreqExplicit:         cliCtx.IsSet("freq"),
 		Duration:             cliCtx.Int("duration"),
 		MaxProfilerProcesses: cliCtx.Int("max-concurrent-procs"),
 		AggrInterval:         cliCtx.Int("aggr-interval"),
