@@ -72,6 +72,10 @@ func (s *Spec) validate() error {
 		return err
 	}
 
+	if s.StopSignal < 0 {
+		return errors.New("stop signal must not be negative")
+	}
+
 	if s.StopGracePeriod < 0 {
 		return errors.New("stop grace period must not be negative")
 	}

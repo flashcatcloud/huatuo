@@ -88,16 +88,78 @@ func effectivePythonFreq(baseFreq int, explicit bool, targetProcs int, availCore
 }
 
 func availableCPUCores() float64 {
-	if cores, ok := parseCgroupV2CPUMax(readTrimmedFile("/sys/fs/cgroup/cpu.max")); ok {
-		return cores
+	return availableCPUCoresFrom("/proc/self/cgroup", "/sys/fs/cgroup", float64(runtime.NumCPU()))
+}
+
+// availableCPUCoresFrom walks the current process's cgroup v2 and v1 cpu
+// hierarchy from leaf to root and returns the tightest finite CPU quota.
+func availableCPUCoresFrom(procCgroupPath, cgroupRoot string, fallback float64) float64 {
+	v2Rel, v1Rel := parseProcSelfCgroup(readTrimmedFile(procCgroupPath))
+	best := 0.0
+	consider := func(cores float64, ok bool) {
+		if ok && cores > 0 && (best == 0 || cores < best) {
+			best = cores
+		}
 	}
-	if cores, ok := parseCgroupV1CPUQuota(
-		readTrimmedFile("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
-		readTrimmedFile("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
-	); ok {
-		return cores
+	walkCgroupAncestors(cgroupRoot, v2Rel, func(dir string) {
+		consider(parseCgroupV2CPUMax(readTrimmedFile(filepath.Join(dir, "cpu.max"))))
+	})
+	for _, v1Mount := range []string{
+		filepath.Join(cgroupRoot, "cpu"),
+		filepath.Join(cgroupRoot, "cpu,cpuacct"),
+	} {
+		walkCgroupAncestors(v1Mount, v1Rel, func(dir string) {
+			consider(parseCgroupV1CPUQuota(
+				readTrimmedFile(filepath.Join(dir, "cpu.cfs_quota_us")),
+				readTrimmedFile(filepath.Join(dir, "cpu.cfs_period_us")),
+			))
+		})
 	}
-	return float64(runtime.NumCPU())
+	if best > 0 {
+		return best
+	}
+	return fallback
+}
+
+func parseProcSelfCgroup(raw string) (v2Rel, v1CPURel string) {
+	for _, line := range strings.Split(raw, "\n") {
+		parts := strings.SplitN(strings.TrimSpace(line), ":", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		controllers, rel := parts[1], parts[2]
+		if parts[0] == "0" && controllers == "" {
+			v2Rel = rel
+			continue
+		}
+		for _, ctrl := range strings.Split(controllers, ",") {
+			if ctrl == "cpu" {
+				v1CPURel = rel
+				break
+			}
+		}
+	}
+	return v2Rel, v1CPURel
+}
+
+func walkCgroupAncestors(mountRoot, rel string, visit func(dir string)) {
+	rel = strings.TrimPrefix(filepath.Clean("/"+rel), "/")
+	cur := mountRoot
+	if rel != "" && rel != "." {
+		cur = filepath.Join(mountRoot, rel)
+	}
+	rootClean := filepath.Clean(mountRoot)
+	for {
+		visit(cur)
+		if filepath.Clean(cur) == rootClean {
+			return
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return
+		}
+		cur = parent
+	}
 }
 
 func readTrimmedFile(path string) string {
@@ -144,14 +206,13 @@ func (p *pythonCPUProfiler) Start(pctx *pcontext.ProfilerContext) error {
 	p.duration = pctx.Duration
 	p.toolPath = pctx.ToolDir
 
-	pids, err := resolvePythonPids(pctx)
+	pids, totalProcs, err := resolvePythonPids(pctx)
 	if err != nil {
 		return err
 	}
 	if err := validateResolvedPIDs("Python", pids); err != nil {
 		return err
 	}
-	totalProcs := len(pids)
 	if len(pctx.PIDs) > 0 {
 		if err := validateProcessExecutables("Python", "python", pids); err != nil {
 			return err
@@ -231,24 +292,24 @@ func (p *pythonCPUProfiler) Stop(_ *pcontext.ProfilerContext) error {
 	return nil
 }
 
-func resolvePythonPids(pctx *pcontext.ProfilerContext) ([]int, error) {
+func resolvePythonPids(pctx *pcontext.ProfilerContext) ([]int, int, error) {
 	if len(pctx.PIDs) > 0 {
-		return pctx.PIDs, nil
+		return pctx.PIDs, len(pctx.PIDs), nil
 	}
 
-	pids, err := profilerprocess.ContainerRootPIDs(pctx.ContainerID, profilerprocess.ExecutableFilter{
+	pids, totalProcs, err := profilerprocess.ContainerRootPIDsWithCount(pctx.ContainerID, profilerprocess.ExecutableFilter{
 		ExecutablePrefix: "python",
 		ExecutablePath:   pctx.ExecPath,
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	if len(pids) == 0 {
-		return nil, fmt.Errorf("sampling failed: no target Python processes found in container %q", pctx.ContainerID)
+		return nil, 0, fmt.Errorf("sampling failed: no target Python processes found in container %q", pctx.ContainerID)
 	}
 
-	return pids, nil
+	return pids, totalProcs, nil
 }
 
 func runPySpy(

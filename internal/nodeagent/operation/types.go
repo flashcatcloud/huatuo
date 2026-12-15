@@ -71,7 +71,6 @@ const (
 	FailureReasonExecutionStartFailed FailureReason = "execution_start_failed"
 	FailureReasonLaunchTimeout        FailureReason = "launch_timeout"
 	FailureReasonExecutionFailed      FailureReason = "execution_failed"
-	FailureReasonExecutionTimeout     FailureReason = "execution_timeout"
 	FailureReasonExecutionStopFailed  FailureReason = "execution_stop_failed"
 	FailureReasonFinalizationFailed   FailureReason = "finalization_failed"
 	FailureReasonFinalizationTimeout  FailureReason = "finalization_timeout"

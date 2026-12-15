@@ -620,7 +620,7 @@ func TestManagerExecutionTimeoutStopsOperation(t *testing.T) {
 
 	waitClosed(t, stopCalled, "executor Stop on execution timeout")
 	op := waitForStatus(t, manager, KindProfiling, "exec-timeout", StatusTerminal)
-	if op.Terminal == nil || op.Terminal.Outcome != OutcomeFailed || op.Terminal.Reason != FailureReasonExecutionTimeout {
-		t.Fatalf("terminal = %+v, want failed/%s", op.Terminal, FailureReasonExecutionTimeout)
+	if op.Terminal == nil || op.Terminal.Outcome != OutcomeFailed || op.Terminal.Reason != FailureReasonExecutionFailed || op.Terminal.Message != messageExecutionTimeout {
+		t.Fatalf("terminal = %+v, want failed/%s (%s)", op.Terminal, FailureReasonExecutionFailed, messageExecutionTimeout)
 	}
 }

@@ -34,9 +34,10 @@ import (
 func TestResolvePythonPidsExplicitTargets(t *testing.T) {
 	pctx := &pcontext.ProfilerContext{PIDs: []int{123, 456}}
 
-	pids, err := resolvePythonPids(pctx)
+	pids, total, err := resolvePythonPids(pctx)
 	require.NoError(t, err)
 	require.Equal(t, []int{123, 456}, pids)
+	require.Equal(t, 2, total)
 }
 
 func TestPythonRootPids(t *testing.T) {
@@ -269,6 +270,38 @@ func TestParseCgroupCPUQuota(t *testing.T) {
 
 	_, ok = parseCgroupV1CPUQuota("-1", "100000")
 	require.False(t, ok)
+}
+
+func TestAvailableCPUCoresFromNestedCgroupAncestors(t *testing.T) {
+	root := t.TempDir()
+	// Simulate host-mounted cgroup v2 where pod limit (2C) is on ancestor and huatuo child has "max".
+	podDir := filepath.Join(root, "kubepods.slice", "pod123")
+	childDir := filepath.Join(podDir, "huatuo-bamai")
+	require.NoError(t, os.MkdirAll(childDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(podDir, "cpu.max"), []byte("200000 100000\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(childDir, "cpu.max"), []byte("max 100000\n"), 0o600))
+
+	procCgroup := filepath.Join(t.TempDir(), "cgroup")
+	require.NoError(t, os.WriteFile(procCgroup, []byte("0::/kubepods.slice/pod123/huatuo-bamai\n"), 0o600))
+	require.InDelta(t, 2.0, availableCPUCoresFrom(procCgroup, root, 16), 0.001)
+
+	// Tighter child quota (1C) wins over ancestor (2C).
+	require.NoError(t, os.WriteFile(filepath.Join(childDir, "cpu.max"), []byte("100000 100000\n"), 0o600))
+	require.InDelta(t, 1.0, availableCPUCoresFrom(procCgroup, root, 16), 0.001)
+
+	// cgroup v1 nested cpu controller walk.
+	v1Root := t.TempDir()
+	v1Pod := filepath.Join(v1Root, "cpu", "kubepods", "burstable", "pod123")
+	require.NoError(t, os.MkdirAll(v1Pod, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(v1Pod, "cpu.cfs_quota_us"), []byte("200000\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(v1Pod, "cpu.cfs_period_us"), []byte("100000\n"), 0o600))
+	v1Proc := filepath.Join(t.TempDir(), "cgroup_v1")
+	require.NoError(t, os.WriteFile(v1Proc, []byte("5:cpu,cpuacct:/kubepods/burstable/pod123\n"), 0o600))
+	require.InDelta(t, 2.0, availableCPUCoresFrom(v1Proc, v1Root, 16), 0.001)
+
+	// Unlimited hierarchy falls back to host CPU count.
+	emptyRoot := t.TempDir()
+	require.InDelta(t, 16.0, availableCPUCoresFrom(procCgroup, emptyRoot, 16), 0.001)
 }
 
 func TestPythonWallClockSIGINTRetainsFlushedSamples(t *testing.T) {

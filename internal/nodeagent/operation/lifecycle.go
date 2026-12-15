@@ -180,7 +180,7 @@ func classifyExecution(stopRequested, timedOut bool, waitErr, stopErr error) (*l
 			err = errors.Join(err, stopErr)
 		}
 		return &lifecycleFailure{
-			reason:  FailureReasonExecutionTimeout,
+			reason:  FailureReasonExecutionFailed,
 			message: messageExecutionTimeout,
 			phase:   "execution",
 			err:     err,
