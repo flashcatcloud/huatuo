@@ -44,6 +44,37 @@ func TestJavaParseOptionsKeepsProfilerNames(t *testing.T) {
 	}
 }
 
+func TestJavaSamplingIntervalAndSampleRateAvoidMsTruncation(t *testing.T) {
+	tests := []struct {
+		freq         int
+		wantInterval string
+		wantRate     int64
+	}{
+		{freq: 1, wantInterval: "1000000us", wantRate: 1},
+		{freq: 99, wantInterval: "10101us", wantRate: 99},
+		{freq: 501, wantInterval: "1996us", wantRate: 501},
+		{freq: 600, wantInterval: "1666us", wantRate: 600},
+		{freq: 1000, wantInterval: "1000us", wantRate: 1000},
+	}
+
+	for _, tt := range tests {
+		args := javaCPUBaseArgs(tt.freq)
+		if len(args) < 4 || args[2] != "-i" || args[3] != tt.wantInterval {
+			t.Fatalf("javaCPUBaseArgs(%d) = %v, want -i %s", tt.freq, args, tt.wantInterval)
+		}
+		opt, _, _, err := javaParseOptions(&pcontext.ProfilerContext{
+			Type: profiling.TypeCPU,
+			Freq: tt.freq,
+		})
+		if err != nil {
+			t.Fatalf("javaParseOptions(%d) error = %v", tt.freq, err)
+		}
+		if opt.SampleRate != tt.wantRate {
+			t.Fatalf("javaParseOptions(%d).SampleRate = %d, want %d", tt.freq, opt.SampleRate, tt.wantRate)
+		}
+	}
+}
+
 func TestNewJavaAggregatorUsesOneShotAggregation(t *testing.T) {
 	t.Parallel()
 

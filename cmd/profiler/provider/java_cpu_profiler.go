@@ -17,6 +17,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/ccfos/huatuo/internal/profiler/aggregator"
@@ -88,11 +89,7 @@ func (p *cpuJavaProfiler) Start(pctx *pcontext.ProfilerContext) error {
 		}
 	}
 
-	baseArgs := []string{
-		"--libpath", "/tmp/libasyncProfiler.so",
-		"-i", fmt.Sprintf("%dms", 1000/pctx.Freq),
-		"-j", "256",
-	}
+	baseArgs := javaCPUBaseArgs(pctx.Freq)
 
 	opt := &javaruntime.AsprofSamplingOption{
 		Pids:          pids,
@@ -122,6 +119,40 @@ func javaAggregationInterval(pctx *pcontext.ProfilerContext) time.Duration {
 		return 10 * time.Second
 	}
 	return interval
+}
+
+const minJavaSamplingIntervalUs = 1000
+
+// javaSamplingIntervalUs converts a requested frequency (1..1000 Hz) into a
+// microsecond sampling interval for async-profiler's -i flag, avoiding coarse
+// integer-millisecond truncation (e.g. 600Hz -> 1666us instead of 1ms).
+func javaSamplingIntervalUs(freq int) int {
+	if freq <= 0 {
+		return 0
+	}
+	intervalUs := 1_000_000 / freq
+	if intervalUs < minJavaSamplingIntervalUs {
+		return minJavaSamplingIntervalUs
+	}
+	return intervalUs
+}
+
+func javaCPUBaseArgs(freq int) []string {
+	return []string{
+		"--libpath", "/tmp/libasyncProfiler.so",
+		"-i", fmt.Sprintf("%dus", javaSamplingIntervalUs(freq)),
+		"-j", "256",
+	}
+}
+
+// javaEffectiveSampleRate returns the effective sampling rate in Hz matching
+// the microsecond interval passed to async-profiler.
+func javaEffectiveSampleRate(freq int) int64 {
+	intervalUs := javaSamplingIntervalUs(freq)
+	if intervalUs <= 0 {
+		return int64(freq)
+	}
+	return int64(math.Round(1e6 / float64(intervalUs)))
 }
 
 func (p *cpuJavaProfiler) ReadDataLoop(ctx context.Context, enqueue func(any)) error {

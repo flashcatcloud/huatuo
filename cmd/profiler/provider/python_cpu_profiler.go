@@ -29,6 +29,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ccfos/huatuo/internal/cgroups"
+	cgrouppaths "github.com/ccfos/huatuo/internal/cgroups/paths"
 	"github.com/ccfos/huatuo/internal/executil"
 	"github.com/ccfos/huatuo/internal/log"
 	"github.com/ccfos/huatuo/internal/process"
@@ -69,8 +71,11 @@ func (p *pythonCPUProfiler) NewAggregator(pctx *pcontext.ProfilerContext) (aggre
 
 const (
 	minAdaptivePythonFreq = 19
-	pySpyWallClockSlack   = 3 * time.Second
-	pySpyStopGracePeriod  = 10 * time.Second
+)
+
+var (
+	pySpyWallClockSlack  = 3 * time.Second
+	pySpyStopGracePeriod = 10 * time.Second
 )
 
 func effectivePythonFreq(baseFreq int, explicit bool, targetProcs int, availCores float64) int {
@@ -88,58 +93,54 @@ func effectivePythonFreq(baseFreq int, explicit bool, targetProcs int, availCore
 }
 
 func availableCPUCores() float64 {
-	return availableCPUCoresFrom("/proc/self/cgroup", "/sys/fs/cgroup", float64(runtime.NumCPU()))
+	fallback := float64(runtime.NumCPU())
+	procPaths, err := cgroups.PathsForPID(os.Getpid())
+	if err != nil {
+		return fallback
+	}
+	return availableCPUCoresFrom(procPaths, cgrouppaths.Root(), fallback)
 }
 
 // availableCPUCoresFrom walks the current process's cgroup v2 and v1 cpu
-// hierarchy from leaf to root and returns the tightest finite CPU quota.
-func availableCPUCoresFrom(procCgroupPath, cgroupRoot string, fallback float64) float64 {
-	v2Rel, v1Rel := parseProcSelfCgroup(readTrimmedFile(procCgroupPath))
+// hierarchy from leaf to root and returns the tightest finite CPU quota,
+// capped by fallback when fallback > 0.
+func availableCPUCoresFrom(procPaths *cgroups.ProcessPaths, cgroupRoot string, fallback float64) float64 {
+	if procPaths == nil {
+		return fallback
+	}
+	v2Rel := procPaths.Unified
+	v1Rel := procPaths.Controllers["cpu"]
 	best := 0.0
 	consider := func(cores float64, ok bool) {
 		if ok && cores > 0 && (best == 0 || cores < best) {
 			best = cores
 		}
 	}
-	walkCgroupAncestors(cgroupRoot, v2Rel, func(dir string) {
-		consider(parseCgroupV2CPUMax(readTrimmedFile(filepath.Join(dir, "cpu.max"))))
-	})
-	for _, v1Mount := range []string{
-		filepath.Join(cgroupRoot, "cpu"),
-		filepath.Join(cgroupRoot, "cpu,cpuacct"),
-	} {
-		walkCgroupAncestors(v1Mount, v1Rel, func(dir string) {
-			consider(parseCgroupV1CPUQuota(
-				readTrimmedFile(filepath.Join(dir, "cpu.cfs_quota_us")),
-				readTrimmedFile(filepath.Join(dir, "cpu.cfs_period_us")),
-			))
+	if v2Rel != "" {
+		walkCgroupAncestors(cgroupRoot, v2Rel, func(dir string) {
+			consider(parseCgroupV2CPUMax(readTrimmedFile(filepath.Join(dir, "cpu.max"))))
 		})
 	}
+	if v1Rel != "" {
+		for _, v1Mount := range []string{
+			filepath.Join(cgroupRoot, "cpu"),
+			filepath.Join(cgroupRoot, "cpu,cpuacct"),
+		} {
+			walkCgroupAncestors(v1Mount, v1Rel, func(dir string) {
+				consider(parseCgroupV1CPUQuota(
+					readTrimmedFile(filepath.Join(dir, "cpu.cfs_quota_us")),
+					readTrimmedFile(filepath.Join(dir, "cpu.cfs_period_us")),
+				))
+			})
+		}
+	}
 	if best > 0 {
+		if fallback > 0 && best > fallback {
+			return fallback
+		}
 		return best
 	}
 	return fallback
-}
-
-func parseProcSelfCgroup(raw string) (v2Rel, v1CPURel string) {
-	for _, line := range strings.Split(raw, "\n") {
-		parts := strings.SplitN(strings.TrimSpace(line), ":", 3)
-		if len(parts) != 3 {
-			continue
-		}
-		controllers, rel := parts[1], parts[2]
-		if parts[0] == "0" && controllers == "" {
-			v2Rel = rel
-			continue
-		}
-		for _, ctrl := range strings.Split(controllers, ",") {
-			if ctrl == "cpu" {
-				v1CPURel = rel
-				break
-			}
-		}
-	}
-	return v2Rel, v1CPURel
 }
 
 func walkCgroupAncestors(mountRoot, rel string, visit func(dir string)) {
@@ -355,8 +356,11 @@ func runPySpy(
 			// py-spy exits on sample count (duration * rate), not wall-clock time.
 			// When CPU-throttled, SIGINT at the wall-clock deadline lets py-spy flush
 			// collected samples and exit cleanly instead of stretching past callers' timeouts.
+			// Only retain samples when py-spy emitted its completion summary (establishing
+			// a clean SIGINT flush rather than a SIGKILL truncation with partial memfd data).
+			hasFlushedSamples := len(bytes.TrimSpace(output.Memfd)) > 0 && pythonHasCompletion(result.Diagnostics)
 			if errors.Is(err, executil.ErrRunTimeout) && ctx.Err() == nil &&
-				(len(bytes.TrimSpace(output.Memfd)) > 0 || pythonEmptySuccess(result.Diagnostics)) {
+				(hasFlushedSamples || pythonEmptySuccess(result.Diagnostics)) {
 				log.Warnf("python cpu profiler: py-spy PID[%d] reached wall-clock limit (%ds), kept flushed samples via SIGINT", pid, dur)
 				err = nil
 			}
@@ -384,6 +388,10 @@ func buildPySpyArgs(pid int, duration, frequency, outputPath string) []string {
 }
 
 var pythonCompletion = regexp.MustCompile(`(?m)^py-spy> Wrote raw flamegraph data[^\r\n]* Samples: ([0-9]+) Errors: ([0-9]+)\r?$`)
+
+func pythonHasCompletion(diagnostics []byte) bool {
+	return len(pythonCompletion.FindAllSubmatch(diagnostics, -1)) == 1
+}
 
 func pythonEmptySuccess(diagnostics []byte) bool {
 	summaries := pythonCompletion.FindAllSubmatch(diagnostics, -1)

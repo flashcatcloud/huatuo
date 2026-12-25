@@ -84,11 +84,11 @@ func (m *Manager) runOperation(managed *managedOperation) {
 	m.startStop(action)
 
 	waitErr := runtime.executor.Wait()
+	m.mu.Lock()
+	managed.isFinalizing = true
 	if execTimer != nil {
 		execTimer.Stop()
 	}
-	m.mu.Lock()
-	managed.isFinalizing = true
 	stopRequested = managed.state.Status == StatusStopping
 	timedOut := managed.isTimedOut
 	stopStarted := runtime.isStopStarted
@@ -176,6 +176,9 @@ func (m *Manager) timeoutOperation(managed *managedOperation) {
 func classifyExecution(stopRequested, timedOut bool, waitErr, stopErr error) (*lifecycleFailure, Outcome) {
 	if timedOut {
 		err := context.DeadlineExceeded
+		if waitErr != nil {
+			err = errors.Join(err, waitErr)
+		}
 		if stopErr != nil {
 			err = errors.Join(err, stopErr)
 		}
@@ -276,7 +279,7 @@ func (m *Manager) commitTerminalLocked(
 
 // Keep sampler diagnostics within the task response budget.
 func (f *lifecycleFailure) terminalMessage(kind Kind) string {
-	if kind != KindProfiling || f.err == nil || (f.phase != "start" && f.phase != "wait") {
+	if kind != KindProfiling || f.err == nil || (f.phase != "start" && f.phase != "wait" && f.phase != "execution") {
 		return f.message
 	}
 	var diagnostic interface {
@@ -288,6 +291,13 @@ func (f *lifecycleFailure) terminalMessage(kind Kind) string {
 		return f.message
 	}
 	const limit = 2048
+	if f.phase == "execution" {
+		output := diagnosticTail(diagnostic.SamplerOutput(), limit-len(f.message)-1)
+		if output == "" {
+			return f.message
+		}
+		return f.message + "\n" + output
+	}
 	cause := diagnostic.Unwrap()
 	if cause == nil {
 		return f.message
