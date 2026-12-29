@@ -109,53 +109,136 @@ func TestCollapsedFileCollectorIgnoresUnpublishedWindow(t *testing.T) {
 	}
 }
 
-func TestCollapsedFileSequence(t *testing.T) {
+func TestWindowPath(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
 		name      string
-		path      string
-		want      uint64
+		pattern   string
+		seq       uint64
+		want      string
 		wantError bool
 	}{
 		{
-			name: "valid sequence",
-			path: "/tmp/huatuo-asprof-session-cpu-1234-63.collapsed",
-			want: 63,
+			name:    "valid pattern",
+			pattern: "/tmp/huatuo-asprof-session-cpu-1234-*.collapsed",
+			seq:     63,
+			want:    "/tmp/huatuo-asprof-session-cpu-1234-63.collapsed",
 		},
-		{name: "missing sequence", path: "/tmp/profile-final.collapsed", wantError: true},
-		{name: "invalid sequence", path: "/tmp/profile-x.collapsed", wantError: true},
-		{name: "large sequence", path: "/tmp/profile-1024.collapsed", want: 1024},
+		{
+			name:      "missing wildcard",
+			pattern:   "/tmp/profile-final.collapsed",
+			seq:       0,
+			wantError: true,
+		},
+		{
+			name:      "multiple wildcards",
+			pattern:   "/tmp/profile-*-*.collapsed",
+			seq:       0,
+			wantError: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := collapsedFileSequence(tt.path)
+			got, err := windowPath(tt.pattern, tt.seq)
 			if tt.wantError {
 				if err == nil {
-					t.Errorf("collapsedFileSequence() error=nil, want non-nil")
+					t.Errorf("windowPath() error=nil, want non-nil")
 				}
 				return
 			}
 			if err != nil {
-				t.Errorf("collapsedFileSequence() error=%v, want nil", err)
+				t.Errorf("windowPath() error=%v, want nil", err)
 				return
 			}
 			if got != tt.want {
-				t.Errorf("collapsedFileSequence()=%d, want %d", got, tt.want)
+				t.Errorf("windowPath()=%q, want %q", got, tt.want)
 			}
 		})
 	}
 }
 
-func BenchmarkCollapsedFileSequence(b *testing.B) {
-	path := "/tmp/huatuo-asprof-session-cpu-1234-63.collapsed"
-	b.ReportAllocs()
-	for range b.N {
-		if _, err := collapsedFileSequence(path); err != nil {
-			b.Fatal(err)
+func TestCollapsedFileCollectorCleanupRemovesOnlySessionFiles(t *testing.T) {
+	dir := t.TempDir()
+	pattern := filepath.Join(dir, "huatuo-asprof-sess1-mem-1234-*.collapsed")
+	sessionFiles := []string{
+		filepath.Join(dir, "huatuo-asprof-sess1-mem-1234-0.collapsed"),
+		filepath.Join(dir, "huatuo-asprof-sess1-mem-1234-1.collapsed"),
+	}
+	for _, p := range sessionFiles {
+		if err := os.WriteFile(p, []byte("main 1\n"), 0o600); err != nil {
+			t.Fatal(err)
 		}
+	}
+	marker := filepath.Join(dir, "huatuo-asprof-sess1-mem-1234.complete")
+	if err := os.WriteFile(marker, []byte("window-completion-v1\n1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unrelated := filepath.Join(dir, "huatuo-asprof-other-mem-1234-0.collapsed")
+	if err := os.WriteFile(unrelated, []byte("other 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, c := newTestCollapsedFileCollector(t, []int{1234}, map[int]string{1234: pattern})
+	if err := c.scanOutputFiles(); err != nil {
+		t.Fatal(err)
+	}
+	complete, err := c.complete()
+	if err != nil || !complete {
+		t.Fatalf("complete=%v err=%v", complete, err)
+	}
+	if err := c.cleanup(); err != nil {
+		t.Fatalf("cleanup() error = %v", err)
+	}
+	// Cleanup is idempotent when called again.
+	if err := c.cleanup(); err != nil {
+		t.Fatalf("second cleanup() error = %v", err)
+	}
+	for _, p := range append(sessionFiles, marker) {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected session file %q removed, stat err = %v", p, err)
+		}
+	}
+	if _, err := os.Stat(unrelated); err != nil {
+		t.Fatalf("unrelated file should remain, stat err = %v", err)
+	}
+}
+
+func TestCompletionMarkerPathAndRollbackCleanup(t *testing.T) {
+	for _, bad := range []string{"", "-*.collapsed", "/tmp/profile.collapsed"} {
+		if _, err := completionMarkerPath(bad); err == nil {
+			t.Fatalf("completionMarkerPath(%q) = nil, want error", bad)
+		}
+	}
+
+	dir := t.TempDir()
+	pattern := filepath.Join(dir, "huatuo-asprof-rb-cpu-99-*.collapsed")
+	w0 := filepath.Join(dir, "huatuo-asprof-rb-cpu-99-0.collapsed")
+	marker := filepath.Join(dir, "huatuo-asprof-rb-cpu-99.complete")
+	keep := filepath.Join(dir, "huatuo-asprof-other-cpu-99-0.collapsed")
+	for _, p := range []string{w0, marker, keep} {
+		if err := os.WriteFile(p, []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cleanupRolledBackSessionFiles(pattern); err != nil {
+		t.Fatalf("cleanupRolledBackSessionFiles() error = %v", err)
+	}
+	for _, p := range []string{w0, marker} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected rolled-back file %q removed, stat err = %v", p, err)
+		}
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("unrelated file should remain, stat err = %v", err)
+	}
+	if err := CleanupJavaSession(nil); err != nil {
+		t.Fatalf("CleanupJavaSession(nil) error = %v", err)
+	}
+	if err := CleanupJavaSession(&AsprofSamplingOption{}); err != nil {
+		t.Fatalf("CleanupJavaSession(empty) error = %v", err)
 	}
 }
 

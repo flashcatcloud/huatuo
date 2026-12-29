@@ -150,6 +150,14 @@ func Profile(pctx *pcontext.ProfilerContext, p ProfilerMeta) error {
 
 	pipe.Stop()
 
+	if loopErr == nil && !pipe.HasExportError() {
+		if cleaner, ok := p.Impl.(interface{ CleanupSession() error }); ok {
+			if cleanupErr := cleaner.CleanupSession(); cleanupErr != nil {
+				log.Errorf("profiler cleanup session: %v", cleanupErr)
+			}
+		}
+	}
+
 	if confirmsDelivery {
 		// A cancellation must not hide a failed final Java window delivery.
 		return errors.Join(err, loopErr)
