@@ -46,6 +46,7 @@ type Pipeline struct {
 	tracerID      string
 	aggrInterval  time.Duration
 	overflowCount atomic.Int64
+	exportFailed  atomic.Bool
 
 	pctx *profctx.ProfilerContext
 	aggr Aggregator
@@ -217,7 +218,14 @@ func (p *Pipeline) EnqueueAcknowledged(data any) error {
 	}
 }
 
+// HasExportError reports whether any snapshot/export attempt failed during
+// this pipeline's lifetime.
+func (p *Pipeline) HasExportError() bool {
+	return p.exportFailed.Load()
+}
+
 func (p *Pipeline) logAggregateExportError(err error) {
+	p.exportFailed.Store(true)
 	log.WithError(err).WithField("tracer_id", p.tracerID).Errorf("aggregate and export failed")
 }
 

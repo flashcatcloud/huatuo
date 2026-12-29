@@ -137,3 +137,7 @@ func (p *cpuJavaProfiler) ReadDataLoopAcknowledged(ctx context.Context, enqueue 
 	}
 	return javaruntime.ReadAsprofDataLoopAcknowledged(ctx, p.samplingOpt, p.profileOutFile, enqueue)
 }
+
+func (p *cpuJavaProfiler) CleanupSession() error {
+	return javaruntime.CleanupJavaSession(p.samplingOpt)
+}

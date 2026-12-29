@@ -15,13 +15,10 @@
 package java
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,11 +31,6 @@ const (
 	asprofFilePollInterval = 100 * time.Millisecond
 	windowProtocol         = "window-completion-v1"
 )
-
-type collapsedFile struct {
-	path     string
-	sequence uint64
-}
 
 type collapsedFileCollector struct {
 	pids           []int
@@ -76,60 +68,114 @@ func (c *collapsedFileCollector) run(ctx context.Context) error {
 	}
 }
 
-// The agent publishes immutable windows by rename. File size stability cannot
-// distinguish a finished window from a paused writer.
+// The agent publishes immutable windows by rename in strict 0..N sequence.
+// Probe the next expected window path directly in O(1) instead of globbing /tmp.
 func (c *collapsedFileCollector) scanOutputFiles() error {
 	var errs []error
 	for _, pid := range c.pids {
-		files, err := c.listSortedFiles(pid)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		for _, file := range files {
-			if file.sequence < c.nextSequence[pid] {
-				continue
-			}
-			if file.sequence != c.nextSequence[pid] {
+		pattern := c.pidsToFilePath[pid]
+		for {
+			path, err := windowPath(pattern, c.nextSequence[pid])
+			if err != nil {
+				errs = append(errs, err)
 				break
 			}
-			data, err := os.ReadFile(file.path)
+			data, err := os.ReadFile(path)
+			if errors.Is(err, os.ErrNotExist) {
+				break
+			}
 			if err == nil {
 				err = c.enqueueSample(profiler.SampleOutput{PID: pid, Output: string(data)})
 			}
 			if err != nil {
-				errs = append(errs, fmt.Errorf("deliver Java window %q (file retained): %w", file.path, err))
+				errs = append(errs, fmt.Errorf("deliver Java window %q (file retained): %w", path, err))
 				break
 			}
 			c.nextSequence[pid]++
-			// Queue acceptance is not durable export. Retain the session files
-			// for recovery if the controller is killed after this point.
+			// Queue acceptance is not export completion. Retain the session files
+			// until CleanupJavaSession runs after export handoff succeeds.
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func (c *collapsedFileCollector) listSortedFiles(pid int) ([]collapsedFile, error) {
-	paths, err := filepath.Glob(c.pidsToFilePath[pid])
-	if err != nil {
-		return nil, fmt.Errorf("glob output for pid %d: %w", pid, err)
+func windowPath(pattern string, seq uint64) (string, error) {
+	prefix, suffix, ok := strings.Cut(pattern, "*")
+	if !ok || strings.Contains(suffix, "*") {
+		return "", fmt.Errorf("invalid collapsed output pattern %q", pattern)
 	}
-	files := make([]collapsedFile, 0, len(paths))
-	for _, path := range paths {
-		seq, err := collapsedFileSequence(path)
-		if err != nil {
-			return nil, err
+	return prefix + strconv.FormatUint(seq, 10) + suffix, nil
+}
+
+func completionMarkerPath(pattern string) (string, error) {
+	prefix, ok := strings.CutSuffix(pattern, "-*.collapsed")
+	if !ok || prefix == "" {
+		return "", fmt.Errorf("invalid collapsed output pattern %q", pattern)
+	}
+	return prefix + ".complete", nil
+}
+
+func (c *collapsedFileCollector) cleanup() error {
+	var errs []error
+	for _, pid := range c.pids {
+		pattern := c.pidsToFilePath[pid]
+		for seq := uint64(0); seq < c.nextSequence[pid]; seq++ {
+			path, err := windowPath(pattern, seq)
+			if err != nil {
+				errs = append(errs, err)
+				break
+			}
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("remove Java window %q: %w", path, err))
+			}
 		}
-		files = append(files, collapsedFile{path: path, sequence: seq})
+		markerPath, err := completionMarkerPath(pattern)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if err := os.Remove(markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove Java completion %q: %w", markerPath, err))
+		}
 	}
-	slices.SortFunc(files, func(a, b collapsedFile) int { return cmp.Compare(a.sequence, b.sequence) })
-	return files, nil
+	return errors.Join(errs...)
+}
+
+// cleanupRolledBackSessionFiles removes window files and the completion marker
+// emitted when a partially started multi-PID session is rolled back via finish.
+func cleanupRolledBackSessionFiles(pattern string) error {
+	markerPath, err := completionMarkerPath(pattern)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for seq := uint64(0); ; seq++ {
+		path, err := windowPath(pattern, seq)
+		if err != nil {
+			errs = append(errs, err)
+			break
+		}
+		if err := os.Remove(path); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			errs = append(errs, fmt.Errorf("remove rolled-back Java window %q: %w", path, err))
+			break
+		}
+	}
+	if err := os.Remove(markerPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		errs = append(errs, fmt.Errorf("remove rolled-back Java completion %q: %w", markerPath, err))
+	}
+	return errors.Join(errs...)
 }
 
 func (c *collapsedFileCollector) complete() (bool, error) {
 	all := true
 	for _, pid := range c.pids {
-		path := strings.TrimSuffix(c.pidsToFilePath[pid], "-*.collapsed") + ".complete"
+		path, err := completionMarkerPath(c.pidsToFilePath[pid])
+		if err != nil {
+			return false, err
+		}
 		data, err := os.ReadFile(path)
 		if errors.Is(err, os.ErrNotExist) {
 			all = false
@@ -146,7 +192,7 @@ func (c *collapsedFileCollector) complete() (bool, error) {
 		if err != nil || last == ^uint64(0) {
 			return false, fmt.Errorf("invalid Java final sequence in %q", path)
 		}
-		// The marker may have appeared after the preceding directory scan.
+		// The marker may have appeared after the preceding window scan.
 		if c.nextSequence[pid] < last+1 {
 			if err := c.scanOutputFiles(); err != nil {
 				return false, err
@@ -157,25 +203,6 @@ func (c *collapsedFileCollector) complete() (bool, error) {
 		}
 	}
 	return all, nil
-}
-
-func collapsedFileSequence(path string) (uint64, error) {
-	base := filepath.Base(path)
-	stem, ok := strings.CutSuffix(base, ".collapsed")
-	if !ok {
-		return 0, fmt.Errorf("collapsed output %q has no sequence", path)
-	}
-	separator := strings.LastIndexByte(stem, '-')
-	if separator < 0 || separator == len(stem)-1 {
-		return 0, fmt.Errorf("collapsed output %q has no sequence", path)
-	}
-
-	sequenceText := stem[separator+1:]
-	sequence, err := strconv.ParseUint(sequenceText, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("invalid sequence %q in collapsed output %q: %w", sequenceText, path, err)
-	}
-	return sequence, nil
 }
 
 func finishAsprofSampling(ctx context.Context, opt *AsprofSamplingOption, collector *collapsedFileCollector) error {

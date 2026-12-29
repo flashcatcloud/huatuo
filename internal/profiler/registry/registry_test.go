@@ -17,6 +17,7 @@ package registry
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -148,7 +149,9 @@ func TestProfileLogsDataReadingLoopLifecycleOnce(t *testing.T) {
 // Only opt-in providers receive the acknowledged callback.
 type acknowledgedProfiler struct {
 	fakeProfiler
-	called bool
+	called    bool
+	loopErr   error
+	cleanedUp bool
 }
 
 func (p *acknowledgedProfiler) ReadDataLoop(context.Context, func(any)) error {
@@ -157,7 +160,23 @@ func (p *acknowledgedProfiler) ReadDataLoop(context.Context, func(any)) error {
 
 func (p *acknowledgedProfiler) ReadDataLoopAcknowledged(_ context.Context, enqueue func(any) error) error {
 	p.called = true
+	if p.loopErr != nil {
+		return p.loopErr
+	}
 	return enqueue("window")
+}
+
+func (p *acknowledgedProfiler) CleanupSession() error {
+	p.cleanedUp = true
+	return nil
+}
+
+type failingSnapshotAggregator struct {
+	fakeAggregator
+}
+
+func (failingSnapshotAggregator) Snapshot(*pcontext.ProfilerContext) (any, error) {
+	return nil, fmt.Errorf("export failed")
 }
 
 func TestProfileAcknowledgedDelivery(t *testing.T) {
@@ -172,4 +191,55 @@ func TestProfileAcknowledgedDelivery(t *testing.T) {
 	if !p.called {
 		t.Fatal("acknowledged loop not called")
 	}
+	if !p.cleanedUp {
+		t.Fatal("expected CleanupSession to run after successful export")
+	}
+}
+
+func TestProfileRetainsSessionOnDeliveryOrExportError(t *testing.T) {
+	t.Run("loop error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		pctx := &pcontext.ProfilerContext{Ctx: ctx, Cancel: cancel, OutputFormat: output.FormatRemote}
+		p := &acknowledgedProfiler{loopErr: fmt.Errorf("incomplete session")}
+		meta := newMeta(profiling.ImplementationJava, profiling.TypeCPU)
+		meta.Impl = p
+		if err := Profile(pctx, meta); err == nil {
+			t.Fatal("expected Profile() error")
+		}
+		if p.cleanedUp {
+			t.Fatal("CleanupSession must not run when ReadDataLoop fails")
+		}
+	})
+
+	t.Run("export error", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		pctx := &pcontext.ProfilerContext{Ctx: ctx, Cancel: cancel, OutputFormat: output.FormatRemote, IsOneShotAgg: true}
+		p := &acknowledgedProfiler{}
+		meta := newMeta(profiling.ImplementationJava, profiling.TypeCPU)
+		meta.Impl = p
+		meta.NewAggregator = func(*pcontext.ProfilerContext) (aggregator.Aggregator, error) {
+			return failingSnapshotAggregator{}, nil
+		}
+		if err := Profile(pctx, meta); err != nil {
+			t.Fatalf("Profile() error = %v", err)
+		}
+		if p.cleanedUp {
+			t.Fatal("CleanupSession must not run when export fails")
+		}
+	})
+
+	t.Run("canceled context with clean loop cleans up", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		pctx := &pcontext.ProfilerContext{Ctx: ctx, Cancel: cancel, OutputFormat: output.FormatRemote}
+		p := &acknowledgedProfiler{}
+		meta := newMeta(profiling.ImplementationJava, profiling.TypeCPU)
+		meta.Impl = p
+		if err := Profile(pctx, meta); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Profile() error = %v, want context.Canceled", err)
+		}
+		if !p.cleanedUp {
+			t.Fatal("expected CleanupSession to run when canceled context still completed delivery and export")
+		}
+	})
 }

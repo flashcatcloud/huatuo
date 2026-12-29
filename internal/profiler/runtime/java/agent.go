@@ -173,10 +173,20 @@ func StartAsprofSampling(ctx context.Context, opt *AsprofSamplingOption) (map[in
 
 	verifyErr := profilerexec.Verify(cmdResults)
 	if startCtxErr != nil || verifyErr != nil {
+		startedPIDs := opt.activePIDList()
 		cleanupErr := stopActiveAsprofProcesses(ctx, opt)
+		var fileCleanupErrs []error
+		for _, pid := range startedPIDs {
+			if !opt.activePIDs[pid] {
+				if err := cleanupRolledBackSessionFiles(profileOutFile[pid]); err != nil {
+					fileCleanupErrs = append(fileCleanupErrs, err)
+				}
+			}
+		}
 		return nil, errors.Join(
 			fmt.Errorf("start async-profiler: %w", firstError(startCtxErr, verifyErr)),
 			cleanupErr,
+			errors.Join(fileCleanupErrs...),
 		)
 	}
 
@@ -283,6 +293,15 @@ func StopJavaProfiler(ctx context.Context, opt *AsprofSamplingOption) error {
 		return nil
 	}
 	return stopActiveAsprofProcesses(ctx, opt)
+}
+
+// CleanupJavaSession removes delivered window files and the completion marker
+// after export handoff succeeds without error.
+func CleanupJavaSession(opt *AsprofSamplingOption) error {
+	if opt == nil || opt.collector == nil {
+		return nil
+	}
+	return opt.collector.cleanup()
 }
 
 func stopActiveAsprofProcesses(ctx context.Context, opt *AsprofSamplingOption) error {
