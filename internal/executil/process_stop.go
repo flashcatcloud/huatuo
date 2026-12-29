@@ -21,8 +21,8 @@ import (
 	"syscall"
 )
 
-// Stop sends SIGTERM to the process group, escalating to SIGKILL when the
-// context or StopGracePeriod expires. It returns only stopping failures; use
+// Stop sends StopSignal (default SIGTERM) to the process group, escalating to
+// SIGKILL when the context or StopGracePeriod expires. It returns only stopping failures; use
 // Wait for the lifecycle result. Signal failures return promptly and can be retried.
 // Concurrent callers stop independently. Stop preserves output and rejects
 // an unfinished Start; Close instead waits for launch to settle.
@@ -95,8 +95,15 @@ func (p *Process) Close() error {
 	return errors.Join(stopErr, fileErr)
 }
 
+func (p *Process) stopSignal() syscall.Signal {
+	if p.spec.StopSignal != 0 {
+		return p.spec.StopSignal
+	}
+	return syscall.SIGTERM
+}
+
 func (p *Process) stopProcessGroup(ctx context.Context) error {
-	gracefulErr := p.signalProcessGroup(syscall.SIGTERM)
+	gracefulErr := p.signalProcessGroup(p.stopSignal())
 	if gracefulErr != nil {
 		forceErr := p.forceStopAndWait()
 		if forceErr != nil {

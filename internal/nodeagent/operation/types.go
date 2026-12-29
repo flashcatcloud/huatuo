@@ -126,9 +126,10 @@ type Config struct {
 
 // StartRequest contains the common input needed to create an operation.
 type StartRequest struct {
-	RequestID string
-	Kind      Kind
-	Executor  Executor
+	RequestID        string
+	Kind             Kind
+	Executor         Executor
+	ExecutionTimeout time.Duration
 }
 
 func isTerminal(status Status) bool {

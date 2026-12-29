@@ -20,6 +20,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -35,7 +36,10 @@ type Spec struct {
 	// Env replaces the child environment. A nil Env inherits the parent environment.
 	// Entries follow os/exec semantics and are validated during Start, not New.
 	Env []string
-	// StopGracePeriod controls when Stop and Run escalate from SIGTERM to SIGKILL.
+	// StopSignal selects the initial graceful stop signal sent to the process group.
+	// A zero value uses SIGTERM.
+	StopSignal syscall.Signal
+	// StopGracePeriod controls when Stop and Run escalate from StopSignal to SIGKILL.
 	// A zero value uses five seconds.
 	StopGracePeriod time.Duration
 	// MaxStdoutBytes keeps this many newest stdout bytes. A zero value uses 64 KiB.
@@ -66,6 +70,10 @@ func (s *Spec) validate() error {
 
 	if err := validateArgs(s.Args); err != nil {
 		return err
+	}
+
+	if s.StopSignal < 0 {
+		return errors.New("stop signal must not be negative")
 	}
 
 	if s.StopGracePeriod < 0 {

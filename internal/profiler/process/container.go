@@ -45,27 +45,40 @@ type procInfo struct {
 
 // ContainerRootPIDs returns one root PID per matching process tree in containerID.
 func ContainerRootPIDs(containerID string, filter ExecutableFilter) ([]int, error) {
+	rootPIDs, _, err := ContainerRootPIDsWithCount(containerID, filter)
+	return rootPIDs, err
+}
+
+// ContainerRootPIDsWithCount returns one root PID per matching process tree in
+// containerID together with the total number of matched processes across those trees.
+func ContainerRootPIDsWithCount(containerID string, filter ExecutableFilter) ([]int, int, error) {
 	if err := filter.validate(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	cgroupPath, err := pod.ContainerCgroupPathByID(containerID)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	pidMap, err := findProcessesInCgroups(cgroupPath, filter)
 	if err != nil {
-		return nil, fmt.Errorf("scan container %q processes: %w", containerID, err)
+		return nil, 0, fmt.Errorf("scan container %q processes: %w", containerID, err)
 	}
 
 	rootPIDs := make([]int, 0, len(pidMap))
-	for pid := range pidMap {
+	totalProcs := 0
+	for pid, group := range pidMap {
 		rootPIDs = append(rootPIDs, pid)
+		if len(group) > 0 {
+			totalProcs += len(group)
+		} else {
+			totalProcs++
+		}
 	}
 	slices.Sort(rootPIDs)
 
-	return rootPIDs, nil
+	return rootPIDs, totalProcs, nil
 }
 
 func (f ExecutableFilter) validate() error {

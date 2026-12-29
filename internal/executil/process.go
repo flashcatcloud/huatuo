@@ -268,7 +268,7 @@ func (p *Process) reap(cmd *exec.Cmd) {
 
 	cleanupErr := groupErr
 	switch {
-	case groupErr == nil && p.isStopRequested && exitedOnStopSignal(waitErr):
+	case groupErr == nil && p.isStopRequested && exitedOnStopSignal(waitErr, p.stopSignal()):
 		// Launch cancellation already explains the requested signal exit.
 		waitErr = nil
 		if p.startCancelErr == nil {

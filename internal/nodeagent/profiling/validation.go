@@ -77,6 +77,12 @@ func validateRequest(request *StartRequest) error {
 			return fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 		}
 	}
+	if request.Freq < 0 || request.Freq > 1000 {
+		return fmt.Errorf("%w: frequency must be between 1 and 1000", ErrInvalidRequest)
+	}
+	if request.Freq > 0 && (request.Spec.Type != profilingdomain.TypeCPU || request.Spec.Mode != profilingdomain.ModeOnCPU) {
+		return fmt.Errorf("%w: frequency is only supported for on-CPU profiling", ErrInvalidRequest)
+	}
 	return nil
 }
 

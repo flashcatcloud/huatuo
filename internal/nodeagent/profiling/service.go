@@ -58,6 +58,7 @@ type ResultPublisher interface {
 type StartRequest struct {
 	OffCPUPhase profilingdomain.OffCPUPhase
 	HostPID     int
+	Freq        int
 	RequestID   string
 	Duration    time.Duration
 	Scope       observation.Scope
@@ -120,5 +121,6 @@ func (s *Service) Start(
 			s.config.ResultPublisher,
 			request.RequestID,
 		),
+		ExecutionTimeout: request.Duration + 60*time.Second,
 	})
 }

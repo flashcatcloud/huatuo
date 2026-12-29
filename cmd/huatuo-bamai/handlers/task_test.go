@@ -116,3 +116,29 @@ func TestHostPIDRequestKeepsHostScope(t *testing.T) {
 		t.Fatalf("got %+v", got)
 	}
 }
+
+func TestParseHostTaskOptionalFreq(t *testing.T) {
+	exe := "/opt/huatuo/bin/huatuo-bamai"
+	baseArgs := []string{"-t", "cpu", "-l", "python", "--pid", "42", "--tool-path", "/opt/huatuo", "--tracer-id", "cp-1", "--duration", "30", "--aggr-interval", "30", "--max-concurrent-procs", "10", "--output-format", "remote", "--output-storage", "/var/run/huatuo-toolstream.sock"}
+
+	req := NewTaskReq{RequestID: "cp-1", TracerName: "profiler", Timeout: 50, DataType: "db-json", TracerArgs: append(append([]string(nil), baseArgs...), "--freq", "25")}
+	got, err := parseHostTask(&req, exe)
+	if err != nil {
+		t.Fatalf("parseHostTask with valid --freq: %v", err)
+	}
+	if got.Freq != 25 {
+		t.Fatalf("got Freq=%d, want 25", got.Freq)
+	}
+
+	for _, badFreq := range []string{"0", "-1", "1001", "abc"} {
+		bad := NewTaskReq{RequestID: "cp-1", TracerName: "profiler", Timeout: 50, DataType: "db-json", TracerArgs: append(append([]string(nil), baseArgs...), "--freq", badFreq)}
+		if _, err := parseHostTask(&bad, exe); err == nil {
+			t.Fatalf("accepted invalid --freq %q", badFreq)
+		}
+	}
+
+	offcpu := NewTaskReq{RequestID: "cp-1", TracerName: "profiler", Timeout: 50, DataType: "db-json", TracerArgs: []string{"-t", "cpu", "--cpu-mode", "offcpu", "--offcpu-phase", "blocked", "-l", "go", "--pid", "42", "--thread-group", "--tracer-id", "cp-1", "--duration", "30", "--aggr-interval", "10", "--max-concurrent-procs", "10", "--output-format", "remote", "--output-storage", "/var/run/huatuo-toolstream.sock", "--freq", "19"}}
+	if _, err := parseHostTask(&offcpu, exe); err == nil {
+		t.Fatal("accepted --freq for offcpu mode")
+	}
+}

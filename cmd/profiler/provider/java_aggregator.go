@@ -148,6 +148,9 @@ func javaParseOptions(pctx *pcontext.ProfilerContext) (*profiler.ParseOption, st
 	if err != nil {
 		return nil, "", "", err
 	}
+	if pctx.Type == profiling.TypeCPU && pctx.Mode != profiling.ModeOffCPU {
+		opt.SampleRate = javaEffectiveSampleRate(pctx.Freq)
+	}
 
 	prName := "java-" + string(pctx.Type)
 	if pctx.Type == profiling.TypeMemory {

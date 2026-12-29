@@ -25,6 +25,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ccfos/huatuo/internal/cgroups"
+	cgrouppaths "github.com/ccfos/huatuo/internal/cgroups/paths"
 	"github.com/ccfos/huatuo/internal/profiler"
 	pcontext "github.com/ccfos/huatuo/internal/profiler/context"
 
@@ -34,9 +36,10 @@ import (
 func TestResolvePythonPidsExplicitTargets(t *testing.T) {
 	pctx := &pcontext.ProfilerContext{PIDs: []int{123, 456}}
 
-	pids, err := resolvePythonPids(pctx)
+	pids, total, err := resolvePythonPids(pctx)
 	require.NoError(t, err)
 	require.Equal(t, []int{123, 456}, pids)
+	require.Equal(t, 2, total)
 }
 
 func TestPythonRootPids(t *testing.T) {
@@ -227,4 +230,163 @@ if [ "$last" = 456 ]; then echo denied >&2; exit 7; fi`, 1))
 	require.NoError(t, os.WriteFile(path, script, 0o600))
 	p := &pythonCPUProfiler{duration: 1, freq: 99, toolPath: dir, pids: []int{123, 456}}
 	require.ErrorContains(t, p.ReadDataLoop(t.Context(), func(any) { t.Fatal("empty output enqueued") }), "PID[456]")
+}
+
+func TestEffectivePythonFreq(t *testing.T) {
+	cases := []struct {
+		name        string
+		baseFreq    int
+		explicit    bool
+		targetProcs int
+		availCores  float64
+		want        int
+	}{
+		{"2C single process keeps default", 99, false, 1, 2, 99},
+		{"2C two processes keeps default", 99, false, 2, 2, 99},
+		{"2C four processes scales to 49", 99, false, 4, 2, 49},
+		{"2C ten processes floors at 19", 99, false, 10, 2, 19},
+		{"4C ten processes scales to 39", 99, false, 10, 4, 39},
+		{"16C host ten processes keeps default", 99, false, 10, 16, 99},
+		{"500m single process scales to 49", 99, false, 1, 0.5, 49},
+		{"explicit freq is never scaled", 99, true, 10, 2, 99},
+		{"already below floor stays as-is", 10, false, 10, 2, 10},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, effectivePythonFreq(tc.baseFreq, tc.explicit, tc.targetProcs, tc.availCores))
+		})
+	}
+}
+
+func TestParseCgroupCPUQuota(t *testing.T) {
+	cores, ok := parseCgroupV2CPUMax("200000 100000")
+	require.True(t, ok)
+	require.InDelta(t, 2.0, cores, 0.001)
+
+	_, ok = parseCgroupV2CPUMax("max 100000")
+	require.False(t, ok)
+
+	cores, ok = parseCgroupV1CPUQuota("200000", "100000")
+	require.True(t, ok)
+	require.InDelta(t, 2.0, cores, 0.001)
+
+	_, ok = parseCgroupV1CPUQuota("-1", "100000")
+	require.False(t, ok)
+}
+
+func TestAvailableCPUCoresFromNestedCgroupAncestors(t *testing.T) {
+	root := t.TempDir()
+	// Simulate host-mounted cgroup v2 where pod limit (2C) is on ancestor and huatuo child has "max".
+	podDir := filepath.Join(root, "kubepods.slice", "pod123")
+	childDir := filepath.Join(podDir, "huatuo-bamai")
+	require.NoError(t, os.MkdirAll(childDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(podDir, "cpu.max"), []byte("200000 100000\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(childDir, "cpu.max"), []byte("max 100000\n"), 0o600))
+
+	v2Paths := &cgroups.ProcessPaths{Unified: "/kubepods.slice/pod123/huatuo-bamai"}
+	require.InDelta(t, 2.0, availableCPUCoresFrom(v2Paths, root, 16), 0.001)
+
+	// Tighter child quota (1C) wins over ancestor (2C).
+	require.NoError(t, os.WriteFile(filepath.Join(childDir, "cpu.max"), []byte("100000 100000\n"), 0o600))
+	require.InDelta(t, 1.0, availableCPUCoresFrom(v2Paths, root, 16), 0.001)
+
+	// Quota exceeding host fallback is capped by fallback (min(best, fallback)).
+	require.NoError(t, os.WriteFile(filepath.Join(podDir, "cpu.max"), []byte("3200000 100000\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(childDir, "cpu.max"), []byte("max 100000\n"), 0o600))
+	require.InDelta(t, 8.0, availableCPUCoresFrom(v2Paths, root, 8), 0.001)
+
+	// cgroup v1 nested cpu controller walk.
+	v1Root := t.TempDir()
+	v1Pod := filepath.Join(v1Root, "cpu", "kubepods", "burstable", "pod123")
+	require.NoError(t, os.MkdirAll(v1Pod, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(v1Pod, "cpu.cfs_quota_us"), []byte("200000\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(v1Pod, "cpu.cfs_period_us"), []byte("100000\n"), 0o600))
+	v1Paths := &cgroups.ProcessPaths{
+		Controllers: map[string]string{"cpu": "/kubepods/burstable/pod123"},
+	}
+	require.InDelta(t, 2.0, availableCPUCoresFrom(v1Paths, v1Root, 16), 0.001)
+
+	// Unlimited hierarchy or nil ProcessPaths falls back to host CPU count.
+	emptyRoot := t.TempDir()
+	require.InDelta(t, 16.0, availableCPUCoresFrom(v2Paths, emptyRoot, 16), 0.001)
+	require.InDelta(t, 16.0, availableCPUCoresFrom(nil, root, 16), 0.001)
+}
+
+func TestAvailableCPUCoresHonorsHostMountPrefix(t *testing.T) {
+	hostPrefix := t.TempDir()
+	podDir := filepath.Join(hostPrefix, "sys", "fs", "cgroup", "kubepods.slice", "pod456")
+	childDir := filepath.Join(podDir, "huatuo-bamai")
+	require.NoError(t, os.MkdirAll(childDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(podDir, "cpu.max"), []byte("200000 100000\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(childDir, "cpu.max"), []byte("max 100000\n"), 0o600))
+
+	t.Setenv("HOST_MOUNT_PREFIX", hostPrefix)
+	require.Equal(t, filepath.Join(hostPrefix, "sys", "fs", "cgroup"), cgrouppaths.Root())
+
+	procPaths := &cgroups.ProcessPaths{Unified: "/kubepods.slice/pod456/huatuo-bamai"}
+	require.InDelta(t, 2.0, availableCPUCoresFrom(procPaths, cgrouppaths.Root(), 16), 0.001)
+}
+
+func TestPythonWallClockSIGINTRetainsFlushedSamples(t *testing.T) {
+	dir := writeFakePySpy(t, "", 0)
+	path := filepath.Join(dir, "py-spy")
+	script := `#!/bin/sh
+set -eu
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+trap 'printf "foo (app.py:1) 5\n" > "$out"; echo "py-spy> Wrote raw flamegraph data. Samples: 5 Errors: 0"; exit 0' INT
+echo "py-spy> 1.50s behind in sampling, results may be inaccurate. Try reducing the sampling rate"
+sleep 30 &
+wait $!
+`
+	require.NoError(t, os.WriteFile(path, []byte(script), 0o700))
+
+	p := &pythonCPUProfiler{duration: 1, freq: 99, toolPath: dir, pids: []int{123}}
+	var got []profiler.SampleOutput
+	err := p.ReadDataLoop(t.Context(), func(v any) {
+		got = append(got, v.(profiler.SampleOutput))
+	})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Contains(t, got[0].Output, "foo (app.py:1) 5")
+}
+
+func TestPythonWallClockSIGKILLRejectsPartialSamplesWithoutSummary(t *testing.T) {
+	origSlack := pySpyWallClockSlack
+	origGrace := pySpyStopGracePeriod
+	pySpyWallClockSlack = 100 * time.Millisecond
+	pySpyStopGracePeriod = 200 * time.Millisecond
+	t.Cleanup(func() {
+		pySpyWallClockSlack = origSlack
+		pySpyStopGracePeriod = origGrace
+	})
+
+	dir := writeFakePySpy(t, "", 0)
+	path := filepath.Join(dir, "py-spy")
+	// Ignore SIGINT and write partial data without emitting the completion summary,
+	// forcing executil.Run to escalate to SIGKILL after pySpyStopGracePeriod.
+	script := `#!/bin/sh
+set -eu
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+trap '' INT
+printf "partial (app.py:1) 5\n" > "$out"
+echo "py-spy> 1.50s behind in sampling, results may be inaccurate. Try reducing the sampling rate"
+sleep 30
+`
+	require.NoError(t, os.WriteFile(path, []byte(script), 0o700))
+
+	p := &pythonCPUProfiler{duration: 1, freq: 99, toolPath: dir, pids: []int{123}}
+	var got []profiler.SampleOutput
+	err := p.ReadDataLoop(t.Context(), func(v any) {
+		got = append(got, v.(profiler.SampleOutput))
+	})
+	require.Error(t, err)
+	require.Empty(t, got)
 }

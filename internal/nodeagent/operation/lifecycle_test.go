@@ -582,3 +582,89 @@ func TestSamplerFailureDetails(t *testing.T) {
 		t.Fatalf("invalid truncated diagnostic (%d bytes)", len(got))
 	}
 }
+
+func TestManagerExecutionTimeoutStopsOperation(t *testing.T) {
+	manager, err := NewManager(testConfig())
+	if err != nil {
+		t.Fatalf("NewManager() error = %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), testWaitTimeout)
+		defer cancel()
+		_ = manager.Shutdown(ctx)
+	}()
+
+	waitRelease := make(chan struct{})
+	stopCalled := make(chan struct{})
+	executor := &fakeExecutor{
+		waitFn: func() error {
+			<-waitRelease
+			return ErrStopped
+		},
+		stopFn: func(context.Context) error {
+			close(stopCalled)
+			close(waitRelease)
+			return nil
+		},
+	}
+
+	_, _, err = manager.Start(StartRequest{
+		RequestID:        "exec-timeout",
+		Kind:             KindProfiling,
+		Executor:         executor,
+		ExecutionTimeout: 30 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	waitClosed(t, stopCalled, "executor Stop on execution timeout")
+	op := waitForStatus(t, manager, KindProfiling, "exec-timeout", StatusTerminal)
+	if op.Terminal == nil || op.Terminal.Outcome != OutcomeFailed || op.Terminal.Reason != FailureReasonExecutionFailed || op.Terminal.Message != messageExecutionTimeout {
+		t.Fatalf("terminal = %+v, want failed/%s (%s)", op.Terminal, FailureReasonExecutionFailed, messageExecutionTimeout)
+	}
+}
+
+func TestManagerExecutionTimeoutRetainsSamplerDiagnostics(t *testing.T) {
+	manager, err := NewManager(testConfig())
+	if err != nil {
+		t.Fatalf("NewManager() error = %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), testWaitTimeout)
+		defer cancel()
+		_ = manager.Shutdown(ctx)
+	}()
+
+	waitRelease := make(chan struct{})
+	stopCalled := make(chan struct{})
+	const samplerDiag = "py-spy> 4.20s behind in sampling, results may be inaccurate"
+	executor := &fakeExecutor{
+		waitFn: func() error {
+			<-waitRelease
+			return testSamplerError(samplerDiag)
+		},
+		stopFn: func(context.Context) error {
+			close(stopCalled)
+			close(waitRelease)
+			return nil
+		},
+	}
+
+	_, _, err = manager.Start(StartRequest{
+		RequestID:        "exec-timeout-diag",
+		Kind:             KindProfiling,
+		Executor:         executor,
+		ExecutionTimeout: 30 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	waitClosed(t, stopCalled, "executor Stop on execution timeout")
+	op := waitForStatus(t, manager, KindProfiling, "exec-timeout-diag", StatusTerminal)
+	wantMessage := messageExecutionTimeout + "\n" + samplerDiag
+	if op.Terminal == nil || op.Terminal.Outcome != OutcomeFailed || op.Terminal.Reason != FailureReasonExecutionFailed || op.Terminal.Message != wantMessage {
+		t.Fatalf("terminal = %+v, want failed/%s (%q)", op.Terminal, FailureReasonExecutionFailed, wantMessage)
+	}
+}

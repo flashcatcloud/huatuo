@@ -119,6 +119,18 @@ func parseHostTask(req *NewTaskReq, executable string) (*nodeprofiling.StartRequ
 	if lang == "python" && len(a) > 5 && a[5] == strconv.Itoa(duration) {
 		interval = duration
 	}
+	var freq int
+	if len(a) >= 2 && a[len(a)-2] == "--freq" {
+		if spec.Type != profiling.TypeCPU || spec.Mode != profiling.ModeOnCPU {
+			return nil, invalid
+		}
+		parsedFreq, err := strconv.Atoi(a[len(a)-1])
+		if err != nil || parsedFreq < 1 || parsedFreq > 1000 {
+			return nil, invalid
+		}
+		freq = parsedFreq
+		a = a[:len(a)-2]
+	}
 	if !slices.Equal(a, []string{
 		"--tracer-id", req.RequestID, "--duration", strconv.Itoa(duration),
 		"--aggr-interval", strconv.Itoa(interval), "--max-concurrent-procs", "10",
@@ -128,6 +140,7 @@ func parseHostTask(req *NewTaskReq, executable string) (*nodeprofiling.StartRequ
 	}
 	start.Duration = time.Duration(duration) * time.Second
 	start.OffCPUPhase = phase
+	start.Freq = freq
 	return start, nil
 }
 
