@@ -292,7 +292,7 @@ func TestExecutorMultiSpecPartialFailureAndIndependentPublish(t *testing.T) {
 		failIDs: map[string]error{"t-2": errors.New("doris write timeout")},
 	}
 	var recorded []MetricResult
-	exec := newMultiExecutor(process, stream, publisher, "rec-1", specs, resultFile, func(res []MetricResult) {
+	exec := newMultiExecutor(process, stream, publisher, "rec-1", specs, "", resultFile, func(res []MetricResult) {
 		recorded = res
 	})
 
@@ -341,8 +341,8 @@ func TestExecutorMultiSpecPartialFailureAndIndependentPublish(t *testing.T) {
 	if recorded[1].Status != "failed" || !strings.Contains(recorded[1].Error, "attach kprobe failed") {
 		t.Fatalf("spec 1 = %+v, want failed with kprobe error", recorded[1])
 	}
-	if recorded[2].Status != "failed" || !strings.Contains(recorded[2].Error, "doris write timeout") {
-		t.Fatalf("spec 2 = %+v, want failed with publish error", recorded[2])
+	if recorded[2].Status != "failed" || recorded[2].Error != "publish failed: storage backend error" {
+		t.Fatalf("spec 2 = %+v, want failed with sanitized publish error", recorded[2])
 	}
 }
 
@@ -384,7 +384,7 @@ func TestExecutorMultiSpecFinalizeDiscardNeverMarksCompleted(t *testing.T) {
 	}
 	publisher := &perIDPublisher{}
 	var recorded []MetricResult
-	exec := newMultiExecutor(process, stream, publisher, "rec-discard", specs, resultFile, func(res []MetricResult) {
+	exec := newMultiExecutor(process, stream, publisher, "rec-discard", specs, "", resultFile, func(res []MetricResult) {
 		recorded = res
 	})
 
@@ -470,7 +470,7 @@ func TestExecutorMultiSpecConcurrentPublish(t *testing.T) {
 	}
 
 	var recorded []MetricResult
-	exec := newMultiExecutor(process, stream, publisher, "rec-concurrent", specs, "", func(res []MetricResult) {
+	exec := newMultiExecutor(process, stream, publisher, "rec-concurrent", specs, "", "", func(res []MetricResult) {
 		recorded = res
 	})
 
@@ -516,5 +516,328 @@ func TestExecutorMultiSpecConcurrentPublish(t *testing.T) {
 	}
 	if recorded[1].Status != "completed" {
 		t.Fatalf("spec 1 = %+v, want completed", recorded[1])
+	}
+}
+
+func TestExecutorMultiSpecResultFileSafetyAndPrivateDirCleanup(t *testing.T) {
+	t.Run("oversized result file is rejected and private dir is removed", func(t *testing.T) {
+		privateDir, err := os.MkdirTemp("", "huatuo-multi-test-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resultFile := filepath.Join(privateDir, "result.json")
+		oversized := `{"results":[{"profile_type":"cpu","tracer_id":"t-0","status":"failed","error":"` + strings.Repeat("a", (1<<20)+128) + `"}]}`
+		if err := os.WriteFile(resultFile, []byte(oversized), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		exec := &executor{resultDir: privateDir, resultFile: resultFile}
+		if got := exec.readAndRemoveResultFile(); got != nil {
+			t.Fatalf("readAndRemoveResultFile(oversized) = %+v, want nil", got)
+		}
+		if _, err := os.Stat(privateDir); !os.IsNotExist(err) {
+			t.Fatalf("expected private dir %s to be removed, stat err = %v", privateDir, err)
+		}
+	})
+
+	t.Run("non-regular result file (directory) is rejected and private dir is removed", func(t *testing.T) {
+		privateDir, err := os.MkdirTemp("", "huatuo-multi-test-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		nonRegular := filepath.Join(privateDir, "result.json")
+		if err := os.Mkdir(nonRegular, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		exec := &executor{resultDir: privateDir, resultFile: nonRegular}
+		if got := exec.readAndRemoveResultFile(); got != nil {
+			t.Fatalf("readAndRemoveResultFile(dir) = %+v, want nil", got)
+		}
+		if _, err := os.Stat(privateDir); !os.IsNotExist(err) {
+			t.Fatalf("expected private dir %s to be removed, stat err = %v", privateDir, err)
+		}
+	})
+
+	t.Run("missing result file returns nil and private dir is removed", func(t *testing.T) {
+		privateDir, err := os.MkdirTemp("", "huatuo-multi-test-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		missing := filepath.Join(privateDir, "result.json")
+		exec := &executor{resultDir: privateDir, resultFile: missing}
+		if got := exec.readAndRemoveResultFile(); got != nil {
+			t.Fatalf("readAndRemoveResultFile(missing) = %+v, want nil", got)
+		}
+		if _, err := os.Stat(privateDir); !os.IsNotExist(err) {
+			t.Fatalf("expected private dir %s to be removed, stat err = %v", privateDir, err)
+		}
+	})
+
+	t.Run("private dir is removed when process start fails", func(t *testing.T) {
+		stream, err := toolstream.NewServer(filepath.Join(t.TempDir(), "ts.sock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		privateDir, err := os.MkdirTemp("", "huatuo-multi-startfail-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resultFile := filepath.Join(privateDir, "result.json")
+		process, err := executil.New(executil.Spec{Path: filepath.Join(t.TempDir(), "missing-profiler")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		specs := []MetricSpec{
+			{ProfileType: "cpu", TracerID: "rec-sf-0"},
+			{ProfileType: "offcpu:blocked", TracerID: "rec-sf-1"},
+		}
+		exec := newMultiExecutor(process, stream, &perIDPublisher{}, "rec-sf", specs, privateDir, resultFile, nil)
+		if err := exec.Start(t.Context()); err == nil {
+			t.Fatal("Start() error = nil, want failure")
+		}
+		if _, err := os.Stat(privateDir); !os.IsNotExist(err) {
+			t.Fatalf("expected private dir %s to be removed on Start failure, stat err = %v", privateDir, err)
+		}
+	})
+}
+
+func TestExecutorMultiSpecFailedAwaitDoesNotCancelNewSession(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "ts.sock")
+	stream, err := toolstream.NewServer(sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+
+	process, err := executil.New(executil.Spec{Path: "/bin/true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := []MetricSpec{
+		{ProfileType: "cpu", TracerID: "rec-m1-0"},
+		{ProfileType: "offcpu:blocked", TracerID: "rec-m1-1"},
+	}
+	publisher := &perIDPublisher{}
+	exec := newMultiExecutor(process, stream, publisher, "rec-m1", specs, "", "", nil)
+
+	if err := exec.Start(t.Context()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if err := exec.Wait(); err != nil {
+		t.Fatalf("Wait() error = %v", err)
+	}
+
+	// Simulate rec-m1-1's original session being gone before Finalize so its
+	// AwaitSession fails immediately while rec-m1-0 is still awaiting.
+	stream.CancelSession(types.ProfilingToolName, "rec-m1-1")
+
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		// Register a NEW session with the same tracer ID while Finalize is in progress.
+		_ = stream.ExpectSession(types.ProfilingToolName, "rec-m1-1")
+		// Now let rec-m1-0 finish.
+		client, err := toolstream.NewClient(toolstream.ClientOptions{
+			SockPath: sockPath,
+			ToolName: types.ProfilingToolName,
+			Version:  "1",
+			TaskID:   "rec-m1-0",
+		})
+		if err == nil {
+			_ = client.End()
+		}
+	}()
+
+	if err := exec.Finalize(t.Context(), operation.FinalizePublish); err != nil {
+		t.Fatalf("Finalize() error = %v, want nil (rec-m1-0 succeeded)", err)
+	}
+
+	// The newly registered rec-m1-1 session must still be active (not canceled by Finalize).
+	client, err := toolstream.NewClient(toolstream.ClientOptions{
+		SockPath: sockPath,
+		ToolName: types.ProfilingToolName,
+		Version:  "1",
+		TaskID:   "rec-m1-1",
+	})
+	if err != nil {
+		t.Fatalf("NewClient(new rec-m1-1): %v", err)
+	}
+	if err := client.End(); err != nil {
+		t.Fatalf("End(new rec-m1-1): %v", err)
+	}
+	awaitCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := stream.AwaitSession(awaitCtx, types.ProfilingToolName, "rec-m1-1"); err != nil {
+		t.Fatalf("AwaitSession(new rec-m1-1) error = %v; failed await must not cancel newly registered session", err)
+	}
+}
+
+func TestExecutorMultiSpecIndependentAwaitAndPublish(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "ts.sock")
+	stream, err := toolstream.NewServer(sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+
+	process, err := executil.New(executil.Spec{Path: "/bin/true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := []MetricSpec{
+		{ProfileType: "cpu", TracerID: "rec-m2-0"},
+		{ProfileType: "offcpu:blocked", TracerID: "rec-m2-1"},
+	}
+
+	publishedFast := make(chan struct{})
+	publisher := &funcResultPublisher{
+		publish: func(ctx context.Context, requestID string) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if requestID == "rec-m2-0" {
+				close(publishedFast)
+			}
+			return nil
+		},
+	}
+
+	var recorded []MetricResult
+	exec := newMultiExecutor(process, stream, publisher, "rec-m2", specs, "", "", func(res []MetricResult) {
+		recorded = res
+	})
+
+	if err := exec.Start(t.Context()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if err := exec.Wait(); err != nil {
+		t.Fatalf("Wait() error = %v", err)
+	}
+
+	// Only finish rec-m2-0; leave rec-m2-1 stalled in AwaitSession until finalizeCtx expires.
+	client, err := toolstream.NewClient(toolstream.ClientOptions{
+		SockPath: sockPath,
+		ToolName: types.ProfilingToolName,
+		Version:  "1",
+		TaskID:   "rec-m2-0",
+	})
+	if err != nil {
+		t.Fatalf("NewClient(rec-m2-0): %v", err)
+	}
+	if err := client.End(); err != nil {
+		t.Fatalf("End(rec-m2-0): %v", err)
+	}
+
+	finalizeCtx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if err := exec.Finalize(finalizeCtx, operation.FinalizePublish); err != nil {
+		t.Fatalf("Finalize() error = %v, want nil when rec-m2-0 completes independently", err)
+	}
+
+	select {
+	case <-publishedFast:
+	default:
+		t.Fatal("expected rec-m2-0 to publish before rec-m2-1 stalled out finalizeCtx")
+	}
+
+	if len(recorded) != 2 {
+		t.Fatalf("recorded len = %d, want 2: %+v", len(recorded), recorded)
+	}
+	if recorded[0].Status != "completed" {
+		t.Fatalf("spec 0 = %+v, want completed", recorded[0])
+	}
+	if recorded[1].Status != "failed" {
+		t.Fatalf("spec 1 = %+v, want failed", recorded[1])
+	}
+}
+
+func TestExecutorMultiSpecSanitizesAndBoundsMetricErrors(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "ts.sock")
+	stream, err := toolstream.NewServer(sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+
+	resultFile := filepath.Join(t.TempDir(), "result.json")
+	longFileErr := "attach failed at http://10.0.0.5:8030/api/secret?token=abc\nline2\r\n" + strings.Repeat("z", 1024)
+	payload, err := json.Marshal(struct {
+		Results []MetricResult `json:"results"`
+	}{
+		Results: []MetricResult{
+			{ProfileType: "cpu", TracerID: "rec-m5-0", Status: "failed", Error: longFileErr},
+			{ProfileType: "offcpu:blocked", TracerID: "rec-m5-1", Status: "completed"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(resultFile, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	process, err := executil.New(executil.Spec{Path: "/bin/true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := []MetricSpec{
+		{ProfileType: "cpu", TracerID: "rec-m5-0"},
+		{ProfileType: "offcpu:blocked", TracerID: "rec-m5-1"},
+	}
+	publisher := &perIDPublisher{
+		failIDs: map[string]error{
+			"rec-m5-1": errors.New("Post \"http://doris-fe.internal:8030/api/db/tbl/_stream_load\": status 500\nbody: " + strings.Repeat("x", 1024)),
+		},
+	}
+	var recorded []MetricResult
+	exec := newMultiExecutor(process, stream, publisher, "rec-m5", specs, "", resultFile, func(res []MetricResult) {
+		recorded = res
+	})
+
+	if err := exec.Start(t.Context()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if err := exec.Wait(); err != nil {
+		t.Fatalf("Wait() error = %v", err)
+	}
+
+	client, err := toolstream.NewClient(toolstream.ClientOptions{
+		SockPath: sockPath,
+		ToolName: types.ProfilingToolName,
+		Version:  "1",
+		TaskID:   "rec-m5-1",
+	})
+	if err != nil {
+		t.Fatalf("NewClient(rec-m5-1): %v", err)
+	}
+	if err := client.End(); err != nil {
+		t.Fatalf("End(rec-m5-1): %v", err)
+	}
+
+	_ = exec.Finalize(t.Context(), operation.FinalizePublish)
+	if len(recorded) != 2 {
+		t.Fatalf("recorded len = %d, want 2", len(recorded))
+	}
+	for i, r := range recorded {
+		if r.Status != "failed" || r.Error == "" {
+			t.Fatalf("spec %d = %+v, want failed with non-empty sanitized error", i, r)
+		}
+		if len(r.Error) > 256 {
+			t.Errorf("spec %d error length = %d, want <= 256: %q", i, len(r.Error), r.Error)
+		}
+		if strings.ContainsAny(r.Error, "\r\n") {
+			t.Errorf("spec %d error contains newline: %q", i, r.Error)
+		}
+		if strings.Contains(r.Error, "http://") || strings.Contains(r.Error, "doris-fe.internal") || strings.Contains(r.Error, "10.0.0.5") {
+			t.Errorf("spec %d error leaked internal URL: %q", i, r.Error)
+		}
 	}
 }

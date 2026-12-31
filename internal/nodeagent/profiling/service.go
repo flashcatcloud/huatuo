@@ -165,6 +165,9 @@ func (s *Service) recordMetricResults(requestID string, results []MetricResult) 
 		return
 	}
 	copied := slices.Clone(results)
+	for i := range copied {
+		copied[i].Error = SanitizeMetricError(copied[i].Error)
+	}
 
 	s.resultsMu.Lock()
 	defer s.resultsMu.Unlock()
@@ -222,22 +225,30 @@ func (s *Service) Start(
 
 	var (
 		commandSpec executil.Spec
+		resultDir   string
 		resultFile  string
 	)
 	if len(request.Specs) > 0 {
-		resultFile = filepath.Join(
-			os.TempDir(),
-			fmt.Sprintf("huatuo-profiler-result-%s-%d.json", request.RequestID, time.Now().UnixNano()),
-		)
+		resultDir, err = os.MkdirTemp("", "huatuo-multi-*")
+		if err != nil {
+			return nil, false, fmt.Errorf("create multi-spec result dir: %w", err)
+		}
+		resultFile = filepath.Join(resultDir, "result.json")
 		commandSpec, err = buildCommandWithResultFile(request, &s.config, resultFile)
 	} else {
 		commandSpec, err = buildCommand(request, &s.config)
 	}
 	if err != nil {
+		if resultDir != "" {
+			_ = os.RemoveAll(resultDir)
+		}
 		return nil, false, err
 	}
 	process, err := executil.New(commandSpec)
 	if err != nil {
+		if resultDir != "" {
+			_ = os.RemoveAll(resultDir)
+		}
 		return nil, false, fmt.Errorf("%w: build profiler process: %w", ErrInvalidRequest, err)
 	}
 
@@ -249,6 +260,7 @@ func (s *Service) Start(
 			s.config.ResultPublisher,
 			request.RequestID,
 			request.Specs,
+			resultDir,
 			resultFile,
 			func(results []MetricResult) {
 				s.recordMetricResults(request.RequestID, results)
@@ -266,10 +278,16 @@ func (s *Service) Start(
 		s.clearMetricResults(request.RequestID)
 	}
 
-	return s.manager.Start(operation.StartRequest{
+	op, created, err := s.manager.Start(operation.StartRequest{
 		RequestID:        request.RequestID,
 		Kind:             operation.KindProfiling,
 		Executor:         execImpl,
 		ExecutionTimeout: request.Duration + 60*time.Second,
 	})
+	if err != nil || !created {
+		if resultDir != "" {
+			_ = os.RemoveAll(resultDir)
+		}
+	}
+	return op, created, err
 }

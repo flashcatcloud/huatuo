@@ -40,6 +40,15 @@ func IsSafeIdentifier(id string) bool {
 	return safeIdentifierPattern.MatchString(id) && !strings.Contains(id, "..")
 }
 
+// IsScopedTracerID reports whether tracerID is a safe identifier scoped to
+// requestID (either equal to requestID or prefixed with requestID + "-").
+func IsScopedTracerID(requestID, tracerID string) bool {
+	if !IsSafeIdentifier(requestID) || !IsSafeIdentifier(tracerID) {
+		return false
+	}
+	return tracerID == requestID || strings.HasPrefix(tracerID, requestID+"-")
+}
+
 // IsNativeLanguage reports whether language uses the native eBPF profiler implementation.
 func IsNativeLanguage(language Language) bool {
 	return language == LanguageGo || language == LanguageC || language == LanguageCPP

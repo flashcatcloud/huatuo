@@ -453,7 +453,25 @@ func executeMultiUnits(
 	started := make([]*startedUnit, 0, len(units))
 	var loopWG sync.WaitGroup
 
-	for _, unit := range units {
+	var startCtxErr error
+	for i, unit := range units {
+		if err := ctx.Err(); err != nil {
+			startCtxErr = err
+			for _, rem := range units[i:] {
+				for _, rs := range rem.specs {
+					if rs.tsClient != nil {
+						_ = rs.tsClient.Close()
+					}
+					results[rs.index] = multiSpecResult{
+						ProfileType: rs.spec.ProfileType,
+						TracerID:    rs.spec.TracerID,
+						Status:      "failed",
+						Error:       err.Error(),
+					}
+				}
+			}
+			break
+		}
 		for _, rs := range unit.specs {
 			rs.pipe.Start()
 		}
@@ -496,6 +514,9 @@ func executeMultiUnits(
 		if err := writeMultiResultFile(resultFile, results); err != nil {
 			log.Errorf("write multi result file: %v", err)
 		}
+		if startCtxErr != nil {
+			return startCtxErr
+		}
 		return combineMultiSpecErrors(results)
 	}
 
@@ -525,6 +546,10 @@ func executeMultiUnits(
 		log.Infof("multi-native profiler stop by context: %v", ctxErr)
 	case <-allLoopsDone:
 		log.Info("multi-native profiler stop by all loops exiting")
+	}
+
+	if ctxErr == nil {
+		ctxErr = ctx.Err()
 	}
 
 	cancel()

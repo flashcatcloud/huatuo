@@ -110,6 +110,9 @@ func validateMultiSpecRequest(request *StartRequest) error {
 		if !profilingdomain.IsSafeIdentifier(spec.TracerID) {
 			return fmt.Errorf("%w: invalid tracer_id %q", ErrInvalidRequest, spec.TracerID)
 		}
+		if !profilingdomain.IsScopedTracerID(request.RequestID, spec.TracerID) {
+			return fmt.Errorf("%w: tracer_id %q must equal request_id %q or start with %q", ErrInvalidRequest, spec.TracerID, request.RequestID, request.RequestID+"-")
+		}
 		if _, dup := seenTracers[spec.TracerID]; dup {
 			return fmt.Errorf("%w: duplicate tracer_id %q", ErrInvalidRequest, spec.TracerID)
 		}

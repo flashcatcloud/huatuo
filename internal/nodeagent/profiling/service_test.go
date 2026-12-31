@@ -136,8 +136,8 @@ func TestServiceStartPreservesMetricResultsOnRejectedOrIdempotentMultiStart(t *t
 		// Record existing metric_results for another requestID that is not in manager.
 		const targetID = "retained-results-op"
 		svc.recordMetricResults(targetID, []MetricResult{
-			{ProfileType: "cpu", TracerID: "t-cpu", Status: "completed"},
-			{ProfileType: "offcpu:blocked", TracerID: "t-off", Status: "completed"},
+			{ProfileType: "cpu", TracerID: "retained-results-op-cpu", Status: "completed"},
+			{ProfileType: "offcpu:blocked", TracerID: "retained-results-op-off", Status: "completed"},
 		})
 
 		// Attempting to start targetID while at capacity fails with ErrLimitExceeded
@@ -145,8 +145,8 @@ func TestServiceStartPreservesMetricResultsOnRejectedOrIdempotentMultiStart(t *t
 		req := testProfilingRequest()
 		req.RequestID = targetID
 		req.Specs = []MetricSpec{
-			{ProfileType: "cpu", TracerID: "t-cpu"},
-			{ProfileType: "offcpu:blocked", TracerID: "t-off"},
+			{ProfileType: "cpu", TracerID: "retained-results-op-cpu"},
+			{ProfileType: "offcpu:blocked", TracerID: "retained-results-op-off"},
 		}
 		_, created, err := svc.Start(t.Context(), req)
 		if err == nil || created {
@@ -154,7 +154,7 @@ func TestServiceStartPreservesMetricResultsOnRejectedOrIdempotentMultiStart(t *t
 		}
 
 		got := svc.MetricResults(targetID)
-		if len(got) != 2 || got[0].TracerID != "t-cpu" || got[1].TracerID != "t-off" {
+		if len(got) != 2 || got[0].TracerID != "retained-results-op-cpu" || got[1].TracerID != "retained-results-op-off" {
 			t.Fatalf("MetricResults() after rejected Start = %+v, want preserved 2 results", got)
 		}
 	})
@@ -190,8 +190,8 @@ func TestServiceStartPreservesMetricResultsOnRejectedOrIdempotentMultiStart(t *t
 		req := testProfilingRequest()
 		req.RequestID = "multi-idempotent-1"
 		req.Specs = []MetricSpec{
-			{ProfileType: "cpu", TracerID: "tr-cpu"},
-			{ProfileType: "offcpu:blocked", TracerID: "tr-off"},
+			{ProfileType: "cpu", TracerID: "multi-idempotent-1-cpu"},
+			{ProfileType: "offcpu:blocked", TracerID: "multi-idempotent-1-off"},
 		}
 		_, created, err := svc.Start(t.Context(), req)
 		if err != nil || !created {
@@ -210,8 +210,8 @@ func TestServiceStartPreservesMetricResultsOnRejectedOrIdempotentMultiStart(t *t
 		// Record completed results (simulating successful multi-spec finalization)
 		// and verify an idempotent retry preserves them.
 		svc.recordMetricResults(req.RequestID, []MetricResult{
-			{ProfileType: "cpu", TracerID: "tr-cpu", Status: "completed"},
-			{ProfileType: "offcpu:blocked", TracerID: "tr-off", Status: "completed"},
+			{ProfileType: "cpu", TracerID: "multi-idempotent-1-cpu", Status: "completed"},
+			{ProfileType: "offcpu:blocked", TracerID: "multi-idempotent-1-off", Status: "completed"},
 		})
 
 		op, created, err := svc.Start(t.Context(), req)

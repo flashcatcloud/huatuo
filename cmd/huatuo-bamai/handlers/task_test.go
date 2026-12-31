@@ -196,7 +196,24 @@ func TestParseMultiHostTask(t *testing.T) {
 		t.Fatalf("unexpected container multi request: %+v", gotC)
 	}
 
-	// Rejects: duplicate tracer ID, freq without cpu, non-native language, <2 specs, bad tracer ID.
+	// Exact requestID match and requestID-prefix match are both accepted.
+	exactAndPrefix := NewTaskReq{
+		RequestID:  "rec-1",
+		TracerName: "profiler",
+		Timeout:    50,
+		DataType:   "db-json",
+		TracerArgs: baseArgs,
+		Specs: []TaskMetricSpec{
+			{ProfileType: "cpu", TracerID: "rec-1"},
+			{ProfileType: "offcpu:blocked", TracerID: "rec-1-0"},
+		},
+	}
+	if _, err := parseHostTask(&exactAndPrefix, exe); err != nil {
+		t.Fatalf("parseHostTask(exact + prefixed tracer_id) error = %v", err)
+	}
+
+	// Rejects: duplicate tracer ID, freq without cpu, non-native language, <2 specs, bad tracer ID,
+	// and cross-task / mismatched-prefix tracer IDs.
 	badCases := []NewTaskReq{
 		{
 			RequestID: "rec-1", TracerName: "profiler", Timeout: 50, DataType: "db-json",
@@ -222,6 +239,16 @@ func TestParseMultiHostTask(t *testing.T) {
 			RequestID: "rec-1", TracerName: "profiler", Timeout: 50, DataType: "db-json",
 			TracerArgs: baseArgs,
 			Specs:      []TaskMetricSpec{{ProfileType: "cpu", TracerID: "../bad"}, {ProfileType: "offcpu:blocked", TracerID: "rec-1-1"}},
+		},
+		{
+			RequestID: "rec-1", TracerName: "profiler", Timeout: 50, DataType: "db-json",
+			TracerArgs: baseArgs,
+			Specs:      []TaskMetricSpec{{ProfileType: "cpu", TracerID: "other-task-0"}, {ProfileType: "offcpu:blocked", TracerID: "rec-1-1"}},
+		},
+		{
+			RequestID: "rec-1", TracerName: "profiler", Timeout: 50, DataType: "db-json",
+			TracerArgs: baseArgs,
+			Specs:      []TaskMetricSpec{{ProfileType: "cpu", TracerID: "rec-10"}, {ProfileType: "offcpu:blocked", TracerID: "rec-1-1"}},
 		},
 	}
 	for i, bad := range badCases {

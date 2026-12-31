@@ -40,6 +40,26 @@ func TestIsSafeIdentifier(t *testing.T) {
 	}
 }
 
+func TestIsScopedTracerID(t *testing.T) {
+	for _, tc := range []struct {
+		req, tracer string
+		want        bool
+	}{
+		{"rec-1", "rec-1", true},
+		{"rec-1", "rec-1-0", true},
+		{"rec-1", "rec-1-cpu", true},
+		{"rec-1", "rec-10", false},
+		{"rec-1", "rec-1_0", false},
+		{"rec-1", "other-0", false},
+		{"rec-1", "../rec-1-0", false},
+		{"../bad", "../bad-0", false},
+	} {
+		if got := IsScopedTracerID(tc.req, tc.tracer); got != tc.want {
+			t.Errorf("IsScopedTracerID(%q, %q) = %v, want %v", tc.req, tc.tracer, got, tc.want)
+		}
+	}
+}
+
 func TestIsNativeLanguage(t *testing.T) {
 	for _, lang := range []Language{LanguageGo, LanguageC, LanguageCPP} {
 		if !IsNativeLanguage(lang) {

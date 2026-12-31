@@ -77,8 +77,18 @@ func TestValidateMultiSpecRequestIdentifiers(t *testing.T) {
 		}
 	}
 
-	if err := validateRequest(baseRequest("rec-1.job_0+a", "tr-0.a_1+x", "tr-1")); err != nil {
+	if err := validateRequest(baseRequest("rec-1.job_0+a", "rec-1.job_0+a", "rec-1.job_0+a-1")); err != nil {
 		t.Fatalf("valid multi-spec identifiers rejected: %v", err)
+	}
+	if err := validateRequest(baseRequest("rec-1.job_0+a", "rec-1.job_0+a-0.a_1+x", "rec-1.job_0+a-1")); err != nil {
+		t.Fatalf("valid prefixed multi-spec identifiers rejected: %v", err)
+	}
+
+	// Cross-task / mismatched-prefix tracer_ids must be rejected.
+	for _, mismatched := range []string{"other-0", "rec-10", "rec-1_0"} {
+		if err := validateRequest(baseRequest("rec-1", mismatched, "rec-1-1")); !errors.Is(err, ErrInvalidRequest) {
+			t.Errorf("mismatched tracer_id %q: got %v, want ErrInvalidRequest", mismatched, err)
+		}
 	}
 
 	badIDs := []string{
@@ -96,10 +106,10 @@ func TestValidateMultiSpecRequestIdentifiers(t *testing.T) {
 	}
 
 	for _, bad := range badIDs {
-		if err := validateRequest(baseRequest(bad, "tr-0", "tr-1")); !errors.Is(err, ErrInvalidRequest) {
+		if err := validateRequest(baseRequest(bad, bad+"-0", bad+"-1")); !errors.Is(err, ErrInvalidRequest) {
 			t.Errorf("request_id %q: got %v, want ErrInvalidRequest", bad, err)
 		}
-		if err := validateRequest(baseRequest("rec-1", bad, "tr-1")); !errors.Is(err, ErrInvalidRequest) {
+		if err := validateRequest(baseRequest("rec-1", bad, "rec-1-1")); !errors.Is(err, ErrInvalidRequest) {
 			t.Errorf("tracer_id %q: got %v, want ErrInvalidRequest", bad, err)
 		}
 	}

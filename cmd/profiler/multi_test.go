@@ -473,4 +473,129 @@ func TestExecuteMultiUnitsStartsReadLoopBeforeNextUnitStarts(t *testing.T) {
 	require.Equal(t, "completed", report.Results[1].Status)
 }
 
+func TestExecuteMultiUnitsSimultaneousCancelAndAllLoopsDone(t *testing.T) {
+	// Run multiple iterations so Go's pseudo-random select hits both cases when
+	// ctx.Done() and allLoopsDone are simultaneously ready.
+	for i := 0; i < 50; i++ {
+		resultFile := filepath.Join(t.TempDir(), "results.json")
+		ctx, cancel := context.WithCancel(t.Context())
+
+		pctx0 := &pcontext.ProfilerContext{Ctx: ctx, Cancel: cancel, OutputFormat: output.FormatRemote, Duration: 30, TracerID: "t-race"}
+		units := []*multiRunUnit{
+			{
+				profiler: &stubMultiProfiler{
+					exitOnLoop: true,
+					onStart: func() error {
+						// Cancel right after unit starts so both ctx.Done() and allLoopsDone
+						// become ready before/at the select.
+						cancel()
+						return nil
+					},
+				},
+				startCtx: pctx0,
+				specs: []multiRunSpec{
+					{
+						index: 0,
+						spec:  multiSpec{ProfileType: "cpu", TracerID: "t-race", Type: profiling.TypeCPU, Mode: profiling.ModeOnCPU},
+						pctx:  pctx0,
+						pipe:  aggregator.NewPipeline(pctx0, noopAggregator{}),
+					},
+				},
+			},
+		}
+
+		err := executeMultiUnits(ctx, cancel, 30, 1, units, nil, resultFile, nil)
+		require.ErrorIs(t, err, context.Canceled, "iter %d: canceled run must never be misclassified as completed", i)
+
+		raw, readErr := os.ReadFile(resultFile)
+		require.NoError(t, readErr)
+		var report multiResultFile
+		require.NoError(t, json.Unmarshal(raw, &report))
+		require.Len(t, report.Results, 1)
+		require.Equal(t, "failed", report.Results[0].Status, "iter %d", i)
+		require.Equal(t, context.Canceled.Error(), report.Results[0].Error, "iter %d", i)
+	}
+}
+
+func TestExecuteMultiUnitsCancelMidStartupSkipsRemainingUnits(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "ts.sock")
+	srv, err := toolstream.NewServer(sockPath)
+	require.NoError(t, err)
+	require.NoError(t, srv.Start())
+	t.Cleanup(func() { _ = srv.Close() })
+	require.NoError(t, srv.ExpectSession(types.ProfilingToolName, "t-1"))
+
+	tsClient1, err := toolstream.NewClient(toolstream.ClientOptions{
+		SockPath: sockPath,
+		ToolName: types.ProfilingToolName,
+		Version:  "1",
+		TaskID:   "t-1",
+	})
+	require.NoError(t, err)
+
+	resultFile := filepath.Join(t.TempDir(), "results.json")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	unit1Started := false
+	pctx0 := &pcontext.ProfilerContext{Ctx: ctx, Cancel: cancel, OutputFormat: output.FormatRemote, Duration: 30, TracerID: "t-0"}
+	pctx1 := &pcontext.ProfilerContext{Ctx: ctx, Cancel: cancel, OutputFormat: output.FormatRemote, Duration: 30, TracerID: "t-1", ToolstreamClient: tsClient1}
+
+	units := []*multiRunUnit{
+		{
+			profiler: &stubMultiProfiler{
+				onStart: func() error {
+					cancel()
+					return nil
+				},
+			},
+			startCtx: pctx0,
+			specs: []multiRunSpec{
+				{
+					index: 0,
+					spec:  multiSpec{ProfileType: "cpu", TracerID: "t-0", Type: profiling.TypeCPU, Mode: profiling.ModeOnCPU},
+					pctx:  pctx0,
+					pipe:  aggregator.NewPipeline(pctx0, noopAggregator{}),
+				},
+			},
+		},
+		{
+			profiler: &stubMultiProfiler{
+				onStart: func() error {
+					unit1Started = true
+					return nil
+				},
+			},
+			startCtx: pctx1,
+			specs: []multiRunSpec{
+				{
+					index:    1,
+					spec:     multiSpec{ProfileType: "offcpu:blocked", TracerID: "t-1", Type: profiling.TypeCPU, Mode: profiling.ModeOffCPU, OffCPUPhase: profiling.OffCPUPhaseBlocked},
+					pctx:     pctx1,
+					pipe:     aggregator.NewPipeline(pctx1, noopAggregator{}),
+					tsClient: tsClient1,
+				},
+			},
+		},
+	}
+
+	runErr := executeMultiUnits(ctx, cancel, 30, 2, units, nil, resultFile, nil)
+	require.ErrorIs(t, runErr, context.Canceled)
+	require.False(t, unit1Started, "unit 1 must not start after ctx was canceled during unit 0 startup")
+
+	raw, readErr := os.ReadFile(resultFile)
+	require.NoError(t, readErr)
+	var report multiResultFile
+	require.NoError(t, json.Unmarshal(raw, &report))
+	require.Len(t, report.Results, 2)
+	require.Equal(t, "failed", report.Results[0].Status)
+	require.Equal(t, "failed", report.Results[1].Status)
+	require.Equal(t, context.Canceled.Error(), report.Results[1].Error)
+
+	// Unit 1's tsClient must have been closed without End(), so AwaitSession fails.
+	awaitCtx, awaitCancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer awaitCancel()
+	require.Error(t, srv.AwaitSession(awaitCtx, types.ProfilingToolName, "t-1"))
+}
+
 var _ registry.Profiler = (*stubMultiProfiler)(nil)

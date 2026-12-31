@@ -171,7 +171,7 @@ func parseMultiHostTask(req *NewTaskReq) (*nodeprofiling.StartRequest, error) {
 	specs := make([]nodeprofiling.MetricSpec, 0, len(req.Specs))
 	var hasCPU bool
 	for _, s := range req.Specs {
-		if !profiling.IsSupportedNativeProfileType(s.ProfileType) || !profiling.IsSafeIdentifier(s.TracerID) {
+		if !profiling.IsSupportedNativeProfileType(s.ProfileType) || !profiling.IsScopedTracerID(req.RequestID, s.TracerID) {
 			return nil, invalid
 		}
 		if _, dup := seenTracers[s.TracerID]; dup {
@@ -278,6 +278,9 @@ func hostTaskRoutes(opts *ServerOptions) []server.Route {
 					result["error"] = op.Terminal.Message
 				}
 				if metricResults := opts.ProfilingService.MetricResults(op.RequestID); len(metricResults) > 0 {
+					for i := range metricResults {
+						metricResults[i].Error = nodeprofiling.SanitizeMetricError(metricResults[i].Error)
+					}
 					result["metric_results"] = metricResults
 				}
 			}

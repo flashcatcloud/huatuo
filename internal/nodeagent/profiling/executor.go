@@ -19,18 +19,74 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ccfos/huatuo/internal/executil"
+	"github.com/ccfos/huatuo/internal/log"
 	"github.com/ccfos/huatuo/internal/nodeagent/operation"
 	"github.com/ccfos/huatuo/internal/toolstream"
 	"github.com/ccfos/huatuo/pkg/types"
 )
 
-const multiSpecAwaitGrace = 10 * time.Second
+const (
+	multiSpecAwaitGrace = 10 * time.Second
+	maxResultFileBytes  = 1 << 20 // 1 MiB
+	maxMetricErrorBytes = 256
+)
+
+var metricErrorURLPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
+
+// SanitizeMetricError normalizes whitespace, redacts URLs, and bounds a
+// per-metric error string so API responses remain concise and do not leak
+// internal endpoints or unbounded payloads.
+func SanitizeMetricError(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	cleaned := strings.Join(strings.Fields(raw), " ")
+	cleaned = metricErrorURLPattern.ReplaceAllString(cleaned, "[redacted-url]")
+	if len(cleaned) <= maxMetricErrorBytes {
+		return cleaned
+	}
+	limit := maxMetricErrorBytes - 3
+	for limit > 0 && !utf8.RuneStart(cleaned[limit]) {
+		limit--
+	}
+	return strings.TrimRight(cleaned[:limit], " ") + "..."
+}
+
+func sanitizePublishError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "publish failed: " + context.DeadlineExceeded.Error()
+	}
+	if errors.Is(err, context.Canceled) {
+		return "publish failed: " + context.Canceled.Error()
+	}
+	return "publish failed: storage backend error"
+}
+
+func sanitizeAwaitError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "await stream failed: " + context.DeadlineExceeded.Error()
+	}
+	if errors.Is(err, context.Canceled) {
+		return "await stream failed: " + context.Canceled.Error()
+	}
+	return "await stream failed"
+}
 
 type executor struct {
 	process    *executil.Process
@@ -38,6 +94,7 @@ type executor struct {
 	publisher  ResultPublisher
 	requestID  string
 	specs      []MetricSpec
+	resultDir  string
 	resultFile string
 	onStart    func()
 	onResults  func([]MetricResult)
@@ -63,6 +120,7 @@ func newMultiExecutor(
 	publisher ResultPublisher,
 	requestID string,
 	specs []MetricSpec,
+	resultDir string,
 	resultFile string,
 	onResults func([]MetricResult),
 ) *executor {
@@ -72,8 +130,19 @@ func newMultiExecutor(
 		publisher:  publisher,
 		requestID:  requestID,
 		specs:      slices.Clone(specs),
+		resultDir:  resultDir,
 		resultFile: resultFile,
 		onResults:  onResults,
+	}
+}
+
+func (e *executor) cleanupResultPath() {
+	if e.resultDir != "" {
+		_ = os.RemoveAll(e.resultDir)
+		return
+	}
+	if e.resultFile != "" {
+		_ = os.Remove(e.resultFile)
 	}
 }
 
@@ -109,6 +178,7 @@ func (e *executor) startMulti(ctx context.Context) error {
 			for _, id := range registered {
 				e.stream.CancelSession(types.ProfilingToolName, id)
 			}
+			e.cleanupResultPath()
 			return fmt.Errorf("expect profiler result stream %s: %w", spec.TracerID, errors.Join(err, e.process.Close()))
 		}
 		registered = append(registered, spec.TracerID)
@@ -117,9 +187,7 @@ func (e *executor) startMulti(ctx context.Context) error {
 		for _, id := range registered {
 			e.stream.CancelSession(types.ProfilingToolName, id)
 		}
-		if e.resultFile != "" {
-			_ = os.Remove(e.resultFile)
-		}
+		e.cleanupResultPath()
 		closeErr := e.process.Close()
 		if !errors.Is(err, executil.ErrProcessAlreadyStarted) {
 			select {
@@ -155,9 +223,7 @@ func (e *executor) Finalize(ctx context.Context, mode operation.FinalizeMode) (e
 			for _, spec := range e.specs {
 				e.stream.CancelSession(types.ProfilingToolName, spec.TracerID)
 			}
-			if e.resultFile != "" {
-				_ = os.Remove(e.resultFile)
-			}
+			e.cleanupResultPath()
 		}
 		return fmt.Errorf("finalize profiler: %w", err)
 	}
@@ -183,13 +249,26 @@ func (e *executor) Finalize(ctx context.Context, mode operation.FinalizeMode) (e
 
 func (e *executor) readAndRemoveResultFile() map[string]MetricResult {
 	if e.resultFile == "" {
+		e.cleanupResultPath()
 		return nil
 	}
-	defer func() { _ = os.Remove(e.resultFile) }()
-	data, err := os.ReadFile(e.resultFile)
+	defer e.cleanupResultPath()
+
+	f, err := os.Open(e.resultFile)
 	if err != nil {
 		return nil
 	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxResultFileBytes {
+		return nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxResultFileBytes+1))
+	if err != nil || len(data) > maxResultFileBytes {
+		return nil
+	}
+
 	var parsed struct {
 		Results []MetricResult `json:"results"`
 	}
@@ -215,7 +294,9 @@ func (e *executor) finalizeMulti(ctx context.Context, mode operation.FinalizeMod
 			e.stream.CancelSession(types.ProfilingToolName, spec.TracerID)
 			errMsg := "profiling aborted"
 			if fr, ok := fileResults[spec.TracerID]; ok && fr.Status == "failed" && fr.Error != "" {
-				errMsg = fr.Error
+				if sanitized := SanitizeMetricError(fr.Error); sanitized != "" {
+					errMsg = sanitized
+				}
 			}
 			results[i] = MetricResult{
 				ProfileType: spec.ProfileType,
@@ -238,82 +319,72 @@ func (e *executor) finalizeMulti(ctx context.Context, mode operation.FinalizeMod
 		for i, spec := range e.specs {
 			if fr, ok := fileResults[spec.TracerID]; ok && fr.Status == "failed" {
 				e.stream.CancelSession(types.ProfilingToolName, spec.TracerID)
+				msg := SanitizeMetricError(fr.Error)
+				if fr.Error != msg {
+					log.Warnf("multi-spec profiler failed for %s (%s): %s", spec.ProfileType, spec.TracerID, fr.Error)
+				}
 				results[i] = MetricResult{
 					ProfileType: spec.ProfileType,
 					TracerID:    spec.TracerID,
 					Status:      "failed",
-					Error:       fr.Error,
+					Error:       msg,
 				}
-				failedErrs = append(failedErrs, fmt.Errorf("%s (%s): %s", spec.ProfileType, spec.TracerID, fr.Error))
+				failedErrs = append(failedErrs, fmt.Errorf("%s (%s): %s", spec.ProfileType, spec.TracerID, msg))
 				continue
 			}
 			pending = append(pending, i)
 		}
 
-		// Concurrently await remaining sessions with a bounded grace timeout.
+		// Run AwaitSession -> Publish independently per spec so a slow/stalled
+		// session cannot block or starve already-finished specs' publish budget.
 		graceCtx, cancelGrace := context.WithTimeout(ctx, multiSpecAwaitGrace)
 		defer cancelGrace()
 
-		awaitErrs := make([]error, len(e.specs))
+		specErrs := make([]error, len(e.specs))
 		var wg sync.WaitGroup
 		for _, idx := range pending {
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
-				awaitErrs[idx] = e.stream.AwaitSession(graceCtx, types.ProfilingToolName, e.specs[idx].TracerID)
+				spec := e.specs[idx]
+				if err := e.stream.AwaitSession(graceCtx, types.ProfilingToolName, spec.TracerID); err != nil {
+					log.Warnf("multi-spec await session failed for %s (%s): %v", spec.ProfileType, spec.TracerID, err)
+					specErrs[idx] = fmt.Errorf("%s (%s): %w", spec.ProfileType, spec.TracerID, err)
+					results[idx] = MetricResult{
+						ProfileType: spec.ProfileType,
+						TracerID:    spec.TracerID,
+						Status:      "failed",
+						Error:       sanitizeAwaitError(err),
+					}
+					return
+				}
+				if err := e.publisher.Publish(ctx, spec.TracerID); err != nil {
+					log.Warnf("multi-spec publish failed for %s (%s): %v", spec.ProfileType, spec.TracerID, err)
+					specErrs[idx] = fmt.Errorf("%s (%s): %w", spec.ProfileType, spec.TracerID, err)
+					results[idx] = MetricResult{
+						ProfileType: spec.ProfileType,
+						TracerID:    spec.TracerID,
+						Status:      "failed",
+						Error:       sanitizePublishError(err),
+					}
+					return
+				}
+				results[idx] = MetricResult{
+					ProfileType: spec.ProfileType,
+					TracerID:    spec.TracerID,
+					Status:      "completed",
+				}
 			}(idx)
 		}
 		wg.Wait()
 
-		var ready []int
-		for _, idx := range pending {
-			spec := e.specs[idx]
-			if awaitErrs[idx] != nil {
-				e.stream.CancelSession(types.ProfilingToolName, spec.TracerID)
-				results[idx] = MetricResult{
-					ProfileType: spec.ProfileType,
-					TracerID:    spec.TracerID,
-					Status:      "failed",
-					Error:       awaitErrs[idx].Error(),
-				}
-				failedErrs = append(failedErrs, fmt.Errorf("%s (%s): %w", spec.ProfileType, spec.TracerID, awaitErrs[idx]))
-				continue
-			}
-			ready = append(ready, idx)
-		}
-
-		// Concurrently publish all awaited-ok specs so one slow visibility poll
-		// cannot starve the shared finalize timeout of the remaining specs.
-		publishErrs := make([]error, len(e.specs))
-		var pubWG sync.WaitGroup
-		for _, idx := range ready {
-			pubWG.Add(1)
-			go func(idx int) {
-				defer pubWG.Done()
-				publishErrs[idx] = e.publisher.Publish(ctx, e.specs[idx].TracerID)
-			}(idx)
-		}
-		pubWG.Wait()
-
 		var succeededCount int
-		for _, idx := range ready {
-			spec := e.specs[idx]
-			if pubErr := publishErrs[idx]; pubErr != nil {
-				results[idx] = MetricResult{
-					ProfileType: spec.ProfileType,
-					TracerID:    spec.TracerID,
-					Status:      "failed",
-					Error:       pubErr.Error(),
-				}
-				failedErrs = append(failedErrs, fmt.Errorf("%s (%s): %w", spec.ProfileType, spec.TracerID, pubErr))
-				continue
+		for _, idx := range pending {
+			if specErrs[idx] != nil {
+				failedErrs = append(failedErrs, specErrs[idx])
+			} else {
+				succeededCount++
 			}
-			results[idx] = MetricResult{
-				ProfileType: spec.ProfileType,
-				TracerID:    spec.TracerID,
-				Status:      "completed",
-			}
-			succeededCount++
 		}
 
 		if e.onResults != nil {
