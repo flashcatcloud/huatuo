@@ -27,11 +27,15 @@ import (
 	"github.com/ccfos/huatuo/internal/profiler/aggregator"
 	pcontext "github.com/ccfos/huatuo/internal/profiler/context"
 	"github.com/ccfos/huatuo/internal/profiler/registry"
+	"github.com/ccfos/huatuo/internal/symbol"
 	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
 
+	"github.com/cilium/ebpf"
 	"golang.org/x/sys/unix"
 )
+
+const onCPUPerfBufferSize = 4096 * 64
 
 func init() {
 	impl := &cpuNativeProfiler{}
@@ -40,6 +44,7 @@ func init() {
 		Implementation: profiling.ImplementationNative,
 		Description:    "Native CPU profiler using ebpf",
 		Impl:           impl,
+		NewImpl:        func() registry.Profiler { return &cpuNativeProfiler{} },
 		NewAggregator:  impl.NewAggregator,
 	})
 }
@@ -52,6 +57,26 @@ type cpuNativeProfiler struct {
 	dbg                *bpf.BpfDbg
 	offCPUMode         bool
 	offCPUStatsEnabled bool
+	sharedStackMaps    map[string]*ebpf.Map
+	sharedUsym         *symbol.UsymResolver
+	offCPURoutes       []OffCPURoute
+}
+
+func (p *cpuNativeProfiler) SetSharedNativeResources(stackMaps map[string]*ebpf.Map, usym *symbol.UsymResolver) {
+	p.sharedStackMaps = stackMaps
+	p.sharedUsym = usym
+}
+
+// ConfigureMergedOffCPU attaches multiple phase-routed enqueue targets to a
+// single native off-CPU profiler instance so native_offcpu_profiler.o is loaded
+// once in OFFCPU_PHASE_FILTER_ALL mode.
+func ConfigureMergedOffCPU(p registry.Profiler, routes []OffCPURoute) error {
+	cpu, ok := p.(*cpuNativeProfiler)
+	if !ok {
+		return fmt.Errorf("expected native CPU profiler for merged off-CPU, got %T", p)
+	}
+	cpu.offCPURoutes = routes
+	return nil
 }
 
 func (n *cpuNativeProfiler) NewAggregator(pctx *pcontext.ProfilerContext) (aggregator.Aggregator, error) {
@@ -101,14 +126,25 @@ func (p *cpuNativeProfiler) Start(pctx *pcontext.ProfilerContext) error {
 	var constants map[string]any
 	if offCPU {
 		objectName = "native_offcpu_profiler.o"
-		constants = newNativeOffCPUBPFConstants(pctx, cssAddr)
+		offCPUCtx := pctx
+		if len(p.offCPURoutes) > 0 {
+			copied := *pctx
+			copied.OffCPUPhase = profiling.OffCPUPhaseAll
+			offCPUCtx = &copied
+		}
+		constants = newNativeOffCPUBPFConstants(offCPUCtx, cssAddr)
 	} else {
 		objectName = "native_oncpu_profiler.o"
 		constants = newNativeBPFConstants(pctx.PID(), cssAddr, pctx.ThreadGroup)
 	}
 
 	dbg := bpf.NewDbg(pctx.LogBpfDebug)
-	b, err := bpf.LoadBPF(objectName, dbg.WithBpfDbg(constants))
+	var b bpf.BPF
+	if len(p.sharedStackMaps) > 0 {
+		b, err = bpf.LoadBPFWithMapReplacements(objectName, dbg.WithBpfDbg(constants), p.sharedStackMaps)
+	} else {
+		b, err = bpf.LoadBPF(objectName, dbg.WithBpfDbg(constants))
+	}
 	if err != nil {
 		return fmt.Errorf("load native CPU %s BPF object %q: %w", pctx.Mode, objectName, err)
 	}
@@ -127,9 +163,9 @@ func (p *cpuNativeProfiler) Start(pctx *pcontext.ProfilerContext) error {
 
 	var ringCtx *ringBufferContext
 	if offCPU {
-		ringCtx, err = newSingleRingBufferContext(b, pctx.Ctx, 4096*257)
+		ringCtx, err = newSingleRingBufferContextWithUsym(b, pctx.Ctx, offCPUPerfBufferSize, p.sharedUsym)
 	} else {
-		ringCtx, err = newRingBufferContext(b, pctx.Ctx, 4096*257, false)
+		ringCtx, err = newRingBufferContextWithUsym(b, pctx.Ctx, onCPUPerfBufferSize, false, p.sharedUsym)
 	}
 	if err != nil {
 		readerErr := fmt.Errorf("create native CPU %s event readers: %w", pctx.Mode, err)

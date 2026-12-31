@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ccfos/huatuo/pkg/observation"
 	profilingdomain "github.com/ccfos/huatuo/pkg/profiling"
 )
 
@@ -59,5 +60,47 @@ func TestValidateEnvironmentUsesSharedToolDir(t *testing.T) {
 	request.Spec.Language = profilingdomain.LanguageGo
 	if err := validateEnvironment(request, config); err != nil {
 		t.Fatalf("native environment without ToolDir: %v", err)
+	}
+}
+
+func TestValidateMultiSpecRequestIdentifiers(t *testing.T) {
+	baseRequest := func(requestID string, tracer0, tracer1 string) *StartRequest {
+		return &StartRequest{
+			RequestID: requestID,
+			Scope:     observation.ScopeHost,
+			HostPID:   1234,
+			Spec:      profilingdomain.Spec{Language: profilingdomain.LanguageGo},
+			Specs: []MetricSpec{
+				{ProfileType: "cpu", TracerID: tracer0},
+				{ProfileType: "offcpu:blocked", TracerID: tracer1},
+			},
+		}
+	}
+
+	if err := validateRequest(baseRequest("rec-1.job_0+a", "tr-0.a_1+x", "tr-1")); err != nil {
+		t.Fatalf("valid multi-spec identifiers rejected: %v", err)
+	}
+
+	badIDs := []string{
+		"",
+		"../escape",
+		"a/b",
+		`a\b`,
+		"a..b",
+		"..",
+		"a=b",
+		"a b",
+		".leading-dot",
+		"-leading-dash",
+		strings.Repeat("a", 129),
+	}
+
+	for _, bad := range badIDs {
+		if err := validateRequest(baseRequest(bad, "tr-0", "tr-1")); !errors.Is(err, ErrInvalidRequest) {
+			t.Errorf("request_id %q: got %v, want ErrInvalidRequest", bad, err)
+		}
+		if err := validateRequest(baseRequest("rec-1", bad, "tr-1")); !errors.Is(err, ErrInvalidRequest) {
+			t.Errorf("tracer_id %q: got %v, want ErrInvalidRequest", bad, err)
+		}
 	}
 }

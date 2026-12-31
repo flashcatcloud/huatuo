@@ -34,7 +34,17 @@ type ProfilerMeta struct {
 	Description    string
 
 	Impl          Profiler
+	NewImpl       func() Profiler
 	NewAggregator func(*pcontext.ProfilerContext) (aggregator.Aggregator, error)
+}
+
+// NewProfiler returns a fresh Profiler instance when NewImpl is configured,
+// falling back to the legacy singleton Impl otherwise.
+func (m ProfilerMeta) NewProfiler() Profiler {
+	if m.NewImpl != nil {
+		return m.NewImpl()
+	}
+	return m.Impl
 }
 
 // Profiler is the sampling lifecycle. Aggregator ownership stays with Profile
@@ -86,7 +96,8 @@ func Profile(pctx *pcontext.ProfilerContext, p ProfilerMeta) error {
 	pipe.Start()
 	log.Info("aggregator started")
 
-	if err := p.Impl.Start(pctx); err != nil {
+	impl := p.NewProfiler()
+	if err := impl.Start(pctx); err != nil {
 		pipe.Stop()
 		pctx.Cancel()
 
@@ -94,7 +105,7 @@ func Profile(pctx *pcontext.ProfilerContext, p ProfilerMeta) error {
 	}
 
 	loopDone := make(chan error, 1)
-	acknowledged, confirmsDelivery := p.Impl.(interface {
+	acknowledged, confirmsDelivery := impl.(interface {
 		ReadDataLoopAcknowledged(ctx context.Context, enqueue func(any) error) error
 	})
 	go func() {
@@ -102,7 +113,7 @@ func Profile(pctx *pcontext.ProfilerContext, p ProfilerMeta) error {
 			loopDone <- acknowledged.ReadDataLoopAcknowledged(pctx.Ctx, pipe.EnqueueAcknowledged)
 			return
 		}
-		loopDone <- p.Impl.ReadDataLoop(pctx.Ctx, pipe.Enqueue)
+		loopDone <- impl.ReadDataLoop(pctx.Ctx, pipe.Enqueue)
 	}()
 	// Native integration tests use this exact message as the barrier before
 	// releasing target workloads. Do not remove, rename, or move this log.
@@ -110,7 +121,7 @@ func Profile(pctx *pcontext.ProfilerContext, p ProfilerMeta) error {
 
 	var deadline <-chan time.Time
 
-	_, managesDuration := p.Impl.(interface{ ManagesDuration() })
+	_, managesDuration := impl.(interface{ ManagesDuration() })
 	if pctx.Duration > 0 && !managesDuration {
 		t := time.NewTimer(time.Duration(pctx.Duration) * time.Second)
 		defer t.Stop()
@@ -144,14 +155,14 @@ func Profile(pctx *pcontext.ProfilerContext, p ProfilerMeta) error {
 	}
 	log.Info("data reading loop ended")
 
-	if stopErr := p.Impl.Stop(pctx); stopErr != nil {
+	if stopErr := impl.Stop(pctx); stopErr != nil {
 		log.Errorf("profiler stop: %v", stopErr)
 	}
 
 	pipe.Stop()
 
 	if loopErr == nil && !pipe.HasExportError() {
-		if cleaner, ok := p.Impl.(interface{ CleanupSession() error }); ok {
+		if cleaner, ok := impl.(interface{ CleanupSession() error }); ok {
 			if cleanupErr := cleaner.CleanupSession(); cleanupErr != nil {
 				log.Errorf("profiler cleanup session: %v", cleanupErr)
 			}

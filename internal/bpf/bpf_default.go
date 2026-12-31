@@ -102,6 +102,12 @@ func LoadBPFFromCollectionSpec(bpfName string, spec *ebpf.CollectionSpec, consts
 
 // LoadBPF loads the BPF object from the default directory and returns it.
 func LoadBPF(bpfName string, consts map[string]any) (BPF, error) {
+	return LoadBPFWithMapReplacements(bpfName, consts, nil)
+}
+
+// LoadBPFWithMapReplacements loads the BPF object from the default directory,
+// replacing any maps present in specs.Maps with the matching handles from replacements.
+func LoadBPFWithMapReplacements(bpfName string, consts map[string]any, replacements map[string]*ebpf.Map) (BPF, error) {
 	if err := validateName(bpfName); err != nil {
 		return nil, err
 	}
@@ -111,20 +117,73 @@ func LoadBPF(bpfName string, consts map[string]any) (BPF, error) {
 	}
 	defer f.Close()
 
-	return loadBPFFromReader(bpfName, f, consts)
+	return loadBPFFromReaderWithMapReplacements(bpfName, f, consts, replacements)
+}
+
+func sharedStackMapSpec(name string) *ebpf.MapSpec {
+	return &ebpf.MapSpec{
+		Name:       name,
+		Type:       ebpf.StackTrace,
+		KeySize:    4,
+		ValueSize:  127 * 8,
+		MaxEntries: 65536,
+	}
+}
+
+// NewSharedStackMaps creates a shared stack_map_a / stack_map_b pair for
+// multi-spec native profiling. The caller owns both handles and must close them
+// only after all BPF collections referencing them have stopped.
+func NewSharedStackMaps() (stackA, stackB *ebpf.Map, err error) {
+	stackA, err = ebpf.NewMap(sharedStackMapSpec("stack_map_a"))
+	if err != nil {
+		return nil, nil, fmt.Errorf("create shared stack_map_a: %w", err)
+	}
+	stackB, err = ebpf.NewMap(sharedStackMapSpec("stack_map_b"))
+	if err != nil {
+		_ = stackA.Close()
+		return nil, nil, fmt.Errorf("create shared stack_map_b: %w", err)
+	}
+	return stackA, stackB, nil
+}
+
+func filterMapReplacements(specMaps map[string]*ebpf.MapSpec, replacements map[string]*ebpf.Map) map[string]*ebpf.Map {
+	if len(replacements) == 0 || len(specMaps) == 0 {
+		return nil
+	}
+	filtered := make(map[string]*ebpf.Map, len(replacements))
+	for name, m := range replacements {
+		if m == nil {
+			continue
+		}
+		if _, ok := specMaps[name]; ok {
+			filtered[name] = m
+		}
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	return filtered
 }
 
 // loadBPFFromReader loads the BPF object from reader.
 func loadBPFFromReader(bpfName string, rd io.ReaderAt, consts map[string]any) (BPF, error) {
+	return loadBPFFromReaderWithMapReplacements(bpfName, rd, consts, nil)
+}
+
+func loadBPFFromReaderWithMapReplacements(bpfName string, rd io.ReaderAt, consts map[string]any, replacements map[string]*ebpf.Map) (BPF, error) {
 	specs, err := ebpf.LoadCollectionSpecFromReader(rd)
 	if err != nil {
 		return nil, fmt.Errorf("parse BPF object %q: %w", bpfName, err)
 	}
 
-	return loadBPFFromCollectionSpec(bpfName, specs, consts)
+	return loadBPFFromCollectionSpecWithMapReplacements(bpfName, specs, consts, replacements)
 }
 
 func loadBPFFromCollectionSpec(bpfName string, specs *ebpf.CollectionSpec, consts map[string]any) (BPF, error) {
+	return loadBPFFromCollectionSpecWithMapReplacements(bpfName, specs, consts, nil)
+}
+
+func loadBPFFromCollectionSpecWithMapReplacements(bpfName string, specs *ebpf.CollectionSpec, consts map[string]any, replacements map[string]*ebpf.Map) (BPF, error) {
 	// RewriteConstants
 	if consts != nil {
 		if err := specs.RewriteConstants(consts); err != nil {
@@ -133,7 +192,17 @@ func loadBPFFromCollectionSpec(bpfName string, specs *ebpf.CollectionSpec, const
 	}
 
 	// loads Maps and Programs into the kernel.
-	coll, err := ebpf.NewCollection(specs)
+	var (
+		coll *ebpf.Collection
+		err  error
+	)
+	if filtered := filterMapReplacements(specs.Maps, replacements); len(filtered) > 0 {
+		coll, err = ebpf.NewCollectionWithOptions(specs, ebpf.CollectionOptions{
+			MapReplacements: filtered,
+		})
+	} else {
+		coll, err = ebpf.NewCollection(specs)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("create BPF collection: %w", err)
 	}

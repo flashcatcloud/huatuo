@@ -142,3 +142,83 @@ func TestParseHostTaskOptionalFreq(t *testing.T) {
 		t.Fatal("accepted --freq for offcpu mode")
 	}
 }
+
+func TestParseMultiHostTask(t *testing.T) {
+	exe := "/opt/huatuo/bin/huatuo-bamai"
+	specs := []TaskMetricSpec{
+		{ProfileType: "cpu", TracerID: "rec-1-0"},
+		{ProfileType: "offcpu:blocked", TracerID: "rec-1-1"},
+		{ProfileType: "memory:physical_usage", TracerID: "rec-1-2"},
+	}
+	baseArgs := []string{
+		"-l", "go", "--pid", "42", "--thread-group",
+		"--duration", "30", "--aggr-interval", "10", "--max-concurrent-procs", "10",
+		"--output-format", "remote", "--output-storage", "/var/run/huatuo-toolstream.sock",
+	}
+
+	req := NewTaskReq{
+		RequestID:  "rec-1",
+		TracerName: "profiler",
+		Timeout:    50,
+		DataType:   "db-json",
+		TracerArgs: append(append([]string(nil), baseArgs...), "--freq", "49"),
+		Specs:      specs,
+	}
+	got, err := parseHostTask(&req, exe)
+	if err != nil {
+		t.Fatalf("parseHostTask(multi) error = %v", err)
+	}
+	if got.HostPID != 42 || got.Freq != 49 || len(got.Specs) != 3 || got.Specs[2].TracerID != "rec-1-2" {
+		t.Fatalf("unexpected parsed multi request: %+v", got)
+	}
+
+	// Container target also works.
+	cid := "b12508996e52dfaf2dad08db7329f470bbe8993dbdbcb1be4f69b1b7c5d0bc25"
+	containerReq := req
+	containerReq.TracerArgs = []string{
+		"-l", "c++", "--container-id", cid, "--thread-group",
+		"--duration", "30", "--aggr-interval", "10", "--max-concurrent-procs", "10",
+		"--output-format", "remote", "--output-storage", "/var/run/huatuo-toolstream.sock",
+	}
+	gotC, err := parseHostTask(&containerReq, exe)
+	if err != nil {
+		t.Fatalf("parseHostTask(multi container) error = %v", err)
+	}
+	if gotC.Scope != observation.ScopeContainer || gotC.ContainerID != cid {
+		t.Fatalf("unexpected container multi request: %+v", gotC)
+	}
+
+	// Rejects: duplicate tracer ID, freq without cpu, non-native language, <2 specs, bad tracer ID.
+	badCases := []NewTaskReq{
+		{
+			RequestID: "rec-1", TracerName: "profiler", Timeout: 50, DataType: "db-json",
+			TracerArgs: baseArgs,
+			Specs:      []TaskMetricSpec{{ProfileType: "cpu", TracerID: "rec-1-0"}, {ProfileType: "offcpu:blocked", TracerID: "rec-1-0"}},
+		},
+		{
+			RequestID: "rec-1", TracerName: "profiler", Timeout: 50, DataType: "db-json",
+			TracerArgs: append(append([]string(nil), baseArgs...), "--freq", "49"),
+			Specs:      []TaskMetricSpec{{ProfileType: "offcpu:blocked", TracerID: "rec-1-0"}, {ProfileType: "offcpu:runqueue", TracerID: "rec-1-1"}},
+		},
+		{
+			RequestID: "rec-1", TracerName: "profiler", Timeout: 50, DataType: "db-json",
+			TracerArgs: []string{"-l", "java", "--pid", "42", "--thread-group", "--duration", "30", "--aggr-interval", "10", "--max-concurrent-procs", "10", "--output-format", "remote", "--output-storage", "/var/run/huatuo-toolstream.sock"},
+			Specs:      specs,
+		},
+		{
+			RequestID: "rec-1", TracerName: "profiler", Timeout: 50, DataType: "db-json",
+			TracerArgs: baseArgs,
+			Specs:      []TaskMetricSpec{{ProfileType: "cpu", TracerID: "rec-1-0"}},
+		},
+		{
+			RequestID: "rec-1", TracerName: "profiler", Timeout: 50, DataType: "db-json",
+			TracerArgs: baseArgs,
+			Specs:      []TaskMetricSpec{{ProfileType: "cpu", TracerID: "../bad"}, {ProfileType: "offcpu:blocked", TracerID: "rec-1-1"}},
+		},
+	}
+	for i, bad := range badCases {
+		if _, err := parseHostTask(&bad, exe); err == nil {
+			t.Fatalf("bad case %d accepted: %+v", i, bad)
+		}
+	}
+}

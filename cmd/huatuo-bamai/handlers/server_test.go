@@ -18,10 +18,16 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/ccfos/huatuo/internal/nodeagent/operation"
+	nodeprofiling "github.com/ccfos/huatuo/internal/nodeagent/profiling"
 	"github.com/ccfos/huatuo/internal/pod"
+	"github.com/ccfos/huatuo/internal/server"
+	"github.com/ccfos/huatuo/internal/toolstream"
 )
 
 func TestNodeRouterTokenAuthentication(t *testing.T) {
@@ -113,4 +119,93 @@ func nodeRequestStatus(t *testing.T, url, token string) int {
 	}
 	defer response.Body.Close()
 	return response.StatusCode
+}
+
+func TestHealthzCapabilitiesHeader(t *testing.T) {
+	dir := t.TempDir()
+	newBin := filepath.Join(dir, "profiler-new")
+	if err := os.WriteFile(newBin, []byte("#!/bin/sh\necho '--spec multi'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldBin := filepath.Join(dir, "profiler-old")
+	if err := os.WriteFile(oldBin, []byte("#!/bin/sh\necho '--type cpu'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := operation.NewManager(operation.Config{
+		MaxConcurrent: 4,
+		Lifecycle: operation.LifecyclePolicy{
+			LaunchTimeout:           time.Second,
+			StopGracePeriod:         time.Second,
+			FinalizationTimeout:     time.Second,
+			TerminalRetentionPeriod: time.Minute,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mgr.Shutdown(context.Background()) })
+
+	ts, err := toolstream.NewServer(filepath.Join(dir, "ts.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeSvc := func(bin string) *nodeprofiling.Service {
+		svc, err := nodeprofiling.NewService(mgr, &nodeprofiling.Config{
+			ProfilerPath:            bin,
+			ToolstreamSocketPath:    filepath.Join(dir, "ts.sock"),
+			NodeAPIAddress:          "127.0.0.1:19704",
+			ToolDir:                 dir,
+			AggregationInterval:     10 * time.Second,
+			MaxConcurrentProcesses:  4,
+			CommandOutputLimitBytes: 4096,
+			ToolstreamServer:        ts,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return svc
+	}
+
+	for _, tc := range []struct {
+		name       string
+		bin        string
+		wantHeader string
+	}{
+		{name: "supports multi_native", bin: newBin, wantHeader: "multi_native"},
+		{name: "legacy profiler", bin: oldBin, wantHeader: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			addr := listener.Addr().String()
+			_ = listener.Close()
+
+			s := server.NewServer(&server.Config{})
+			s.MustRegisterRoutes("", []server.Route{healthzRoute(&ServerOptions{ProfilingService: makeSvc(tc.bin)})})
+			if err := s.Start(addr); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				_ = s.Shutdown(shutdownCtx)
+			})
+
+			resp, err := http.Get("http://" + addr + "/healthz")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			if got := resp.Header.Get("X-Huatuo-Capabilities"); got != tc.wantHeader {
+				t.Fatalf("X-Huatuo-Capabilities = %q, want %q", got, tc.wantHeader)
+			}
+		})
+	}
 }

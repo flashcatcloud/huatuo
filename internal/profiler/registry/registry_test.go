@@ -243,3 +243,32 @@ func TestProfileRetainsSessionOnDeliveryOrExportError(t *testing.T) {
 		}
 	})
 }
+
+func TestProfileUsesNewImplPerCall(t *testing.T) {
+	var created []*acknowledgedProfiler
+	meta := newMeta(profiling.ImplementationNative, profiling.TypeCPU)
+	meta.Impl = &acknowledgedProfiler{}
+	meta.NewImpl = func() Profiler {
+		p := &acknowledgedProfiler{}
+		created = append(created, p)
+		return p
+	}
+
+	for i := 0; i < 2; i++ {
+		ctx, cancel := context.WithCancel(t.Context())
+		pctx := &pcontext.ProfilerContext{Ctx: ctx, Cancel: cancel, OutputFormat: output.FormatRemote}
+		if err := Profile(pctx, meta); err != nil {
+			t.Fatalf("Profile() call %d error = %v", i, err)
+		}
+	}
+
+	if len(created) != 2 {
+		t.Fatalf("NewImpl called %d times, want 2", len(created))
+	}
+	if created[0] == created[1] {
+		t.Fatal("expected distinct Profiler instances per Profile() call")
+	}
+	if meta.Impl.(*acknowledgedProfiler).called {
+		t.Fatal("expected NewImpl to be used instead of singleton Impl")
+	}
+}

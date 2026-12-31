@@ -33,17 +33,26 @@ import (
 	"github.com/ccfos/huatuo/pkg/profiling"
 )
 
+type TaskMetricSpec struct {
+	ProfileType string `json:"profile_type"`
+	TracerID    string `json:"tracer_id"`
+}
+
 type NewTaskReq struct {
-	RequestID  string   `json:"request_id" binding:"omitempty,max=128"`
-	TracerName string   `json:"tracer_name" binding:"required"`
-	Timeout    int      `json:"timeout" binding:"required,number,lt=3600"`
-	DataType   string   `json:"data_type" binding:"required"`
-	TracerArgs []string `json:"trace_args" binding:"omitempty"`
+	RequestID  string           `json:"request_id" binding:"omitempty,max=128"`
+	TracerName string           `json:"tracer_name" binding:"required"`
+	Timeout    int              `json:"timeout" binding:"required,number,lt=3600"`
+	DataType   string           `json:"data_type" binding:"required"`
+	TracerArgs []string         `json:"trace_args" binding:"omitempty"`
+	Specs      []TaskMetricSpec `json:"specs,omitempty"`
 }
 
 var hostJobID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`)
 
 func parseHostTask(req *NewTaskReq, executable string) (*nodeprofiling.StartRequest, error) {
+	if len(req.Specs) > 0 {
+		return parseMultiHostTask(req)
+	}
 	a := req.TracerArgs
 	invalid := errors.New("invalid host profiling arguments: expected a supported mode with package-owned tools and output")
 	if req.TracerName != "profiler" || req.DataType != "db-json" || !hostJobID.MatchString(req.RequestID) ||
@@ -144,6 +153,99 @@ func parseHostTask(req *NewTaskReq, executable string) (*nodeprofiling.StartRequ
 	return start, nil
 }
 
+func parseMultiHostTask(req *NewTaskReq) (*nodeprofiling.StartRequest, error) {
+	invalid := errors.New("invalid host multi-spec profiling arguments")
+	if req.TracerName != "profiler" || req.DataType != "db-json" || !hostJobID.MatchString(req.RequestID) ||
+		req.Timeout < 40 || req.Timeout >= 3600 || len(req.Specs) < 2 || len(req.Specs) > 10 {
+		return nil, invalid
+	}
+
+	a := req.TracerArgs
+	if len(a) < 5 || a[0] != "-l" || (a[2] != "--pid" && a[2] != "--container-id") {
+		return nil, invalid
+	}
+	lang := a[1]
+	if lang != "go" && lang != "c" && lang != "c++" {
+		return nil, invalid
+	}
+
+	seenTracers := make(map[string]struct{}, len(req.Specs))
+	seenTypes := make(map[string]struct{}, len(req.Specs))
+	specs := make([]nodeprofiling.MetricSpec, 0, len(req.Specs))
+	var hasCPU bool
+	for _, s := range req.Specs {
+		if !nodeprofiling.IsSupportedNativeProfileType(s.ProfileType) || !hostJobID.MatchString(s.TracerID) {
+			return nil, invalid
+		}
+		if _, dup := seenTracers[s.TracerID]; dup {
+			return nil, invalid
+		}
+		if _, dup := seenTypes[s.ProfileType]; dup {
+			return nil, invalid
+		}
+		seenTracers[s.TracerID] = struct{}{}
+		seenTypes[s.ProfileType] = struct{}{}
+		if s.ProfileType == "cpu" {
+			hasCPU = true
+		}
+		specs = append(specs, nodeprofiling.MetricSpec{
+			ProfileType: s.ProfileType,
+			TracerID:    s.TracerID,
+		})
+	}
+
+	start := &nodeprofiling.StartRequest{
+		RequestID: req.RequestID,
+		Scope:     observation.ScopeHost,
+		Spec:      profiling.Spec{Language: profiling.Language(lang)},
+		Specs:     specs,
+	}
+	if a[2] == "--pid" {
+		pid, err := strconv.ParseInt(a[3], 10, 32)
+		if err != nil || pid <= 0 {
+			return nil, invalid
+		}
+		start.HostPID = int(pid)
+	} else {
+		if a[3] == "" {
+			return nil, invalid
+		}
+		start.Scope = observation.ScopeContainer
+		start.ContainerID = a[3]
+	}
+
+	a = a[4:]
+	if len(a) < 1 || a[0] != "--thread-group" {
+		return nil, invalid
+	}
+	a = a[1:]
+
+	duration := req.Timeout - 20
+	var freq int
+	if len(a) >= 2 && a[len(a)-2] == "--freq" {
+		if !hasCPU {
+			return nil, invalid
+		}
+		parsedFreq, err := strconv.Atoi(a[len(a)-1])
+		if err != nil || parsedFreq < 1 || parsedFreq > 1000 {
+			return nil, invalid
+		}
+		freq = parsedFreq
+		a = a[:len(a)-2]
+	}
+	if !slices.Equal(a, []string{
+		"--duration", strconv.Itoa(duration),
+		"--aggr-interval", "10", "--max-concurrent-procs", "10",
+		"--output-format", "remote", "--output-storage", "/var/run/huatuo-toolstream.sock",
+	}) {
+		return nil, invalid
+	}
+
+	start.Duration = time.Duration(duration) * time.Second
+	start.Freq = freq
+	return start, nil
+}
+
 func hostTaskRoutes(opts *ServerOptions) []server.Route {
 	routes := []server.Route{
 		{Method: http.MethodPost, Path: "", Handler: func(ctx *server.Context) error {
@@ -171,12 +273,15 @@ func hostTaskRoutes(opts *ServerOptions) []server.Route {
 			if err != nil {
 				return nodeAPIError(err)
 			}
-			result := map[string]string{"status": "running"}
+			result := map[string]any{"status": "running"}
 			if op.Terminal != nil {
 				result["status"] = string(op.Terminal.Outcome)
 				if op.Terminal.Outcome != operation.OutcomeCompleted {
 					result["status"] = "failed"
 					result["error"] = op.Terminal.Message
+				}
+				if metricResults := opts.ProfilingService.MetricResults(op.RequestID); len(metricResults) > 0 {
+					result["metric_results"] = metricResults
 				}
 			}
 			response.Success(ctx, result)

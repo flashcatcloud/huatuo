@@ -28,6 +28,10 @@ import (
 )
 
 func runAction(cliCtx *cli.Context, signalLog *bytes.Buffer) (returnErr error) {
+	if len(cliCtx.StringSlice("spec")) > 0 {
+		return runMultiNativeAction(cliCtx, signalLog)
+	}
+
 	typ := profiling.Type(cliCtx.String("type"))
 	lang := profiling.Language(cliCtx.String("language"))
 

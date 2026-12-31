@@ -16,6 +16,7 @@ package profiling
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -233,5 +234,287 @@ func TestSamplerExitCauseWithAndWithoutOutput(t *testing.T) {
 		if err := process.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+type perIDPublisher struct {
+	mu      sync.Mutex
+	calls   []string
+	failIDs map[string]error
+}
+
+func (p *perIDPublisher) Publish(_ context.Context, requestID string) error {
+	p.mu.Lock()
+	p.calls = append(p.calls, requestID)
+	err := p.failIDs[requestID]
+	p.mu.Unlock()
+	return err
+}
+
+func TestExecutorMultiSpecPartialFailureAndIndependentPublish(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "ts.sock")
+	stream, err := toolstream.NewServer(sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+
+	resultFile := filepath.Join(t.TempDir(), "result.json")
+	payload, err := json.Marshal(struct {
+		Results []MetricResult `json:"results"`
+	}{
+		Results: []MetricResult{
+			{ProfileType: "cpu", TracerID: "t-0", Status: "completed"},
+			{ProfileType: "memory:physical_usage", TracerID: "t-1", Status: "failed", Error: "attach kprobe failed"},
+			{ProfileType: "offcpu:blocked", TracerID: "t-2", Status: "completed"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(resultFile, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	process, err := executil.New(executil.Spec{Path: "/bin/true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := []MetricSpec{
+		{ProfileType: "cpu", TracerID: "t-0"},
+		{ProfileType: "memory:physical_usage", TracerID: "t-1"},
+		{ProfileType: "offcpu:blocked", TracerID: "t-2"},
+	}
+	publisher := &perIDPublisher{
+		failIDs: map[string]error{"t-2": errors.New("doris write timeout")},
+	}
+	var recorded []MetricResult
+	exec := newMultiExecutor(process, stream, publisher, "rec-1", specs, resultFile, func(res []MetricResult) {
+		recorded = res
+	})
+
+	if err := exec.Start(t.Context()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if err := exec.Wait(); err != nil {
+		t.Fatalf("Wait() error = %v", err)
+	}
+
+	// Simulate completed toolstream sessions for t-0 and t-2 (not t-1, which failed to start).
+	for _, tid := range []string{"t-0", "t-2"} {
+		client, err := toolstream.NewClient(toolstream.ClientOptions{
+			SockPath: sockPath,
+			ToolName: types.ProfilingToolName,
+			Version:  "1",
+			TaskID:   tid,
+		})
+		if err != nil {
+			t.Fatalf("NewClient(%s): %v", tid, err)
+		}
+		if err := client.End(); err != nil {
+			t.Fatalf("End(%s): %v", tid, err)
+		}
+	}
+
+	start := time.Now()
+	if err := exec.Finalize(t.Context(), operation.FinalizePublish); err != nil {
+		t.Fatalf("Finalize() error = %v, want nil when >=1 spec succeeded", err)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("Finalize() took %v; expected failed spec t-1 to be canceled immediately without blocking", time.Since(start))
+	}
+
+	// Result file should be cleaned up.
+	if _, err := os.Stat(resultFile); !os.IsNotExist(err) {
+		t.Fatalf("expected result file %s to be removed", resultFile)
+	}
+
+	if len(recorded) != 3 {
+		t.Fatalf("recorded len = %d, want 3: %+v", len(recorded), recorded)
+	}
+	if recorded[0].Status != "completed" {
+		t.Fatalf("spec 0 = %+v, want completed", recorded[0])
+	}
+	if recorded[1].Status != "failed" || !strings.Contains(recorded[1].Error, "attach kprobe failed") {
+		t.Fatalf("spec 1 = %+v, want failed with kprobe error", recorded[1])
+	}
+	if recorded[2].Status != "failed" || !strings.Contains(recorded[2].Error, "doris write timeout") {
+		t.Fatalf("spec 2 = %+v, want failed with publish error", recorded[2])
+	}
+}
+
+func TestExecutorMultiSpecFinalizeDiscardNeverMarksCompleted(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "ts.sock")
+	stream, err := toolstream.NewServer(sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+
+	resultFile := filepath.Join(t.TempDir(), "result.json")
+	payload, err := json.Marshal(struct {
+		Results []MetricResult `json:"results"`
+	}{
+		Results: []MetricResult{
+			{ProfileType: "cpu", TracerID: "t-0", Status: "completed"},
+			{ProfileType: "memory:physical_usage", TracerID: "t-1", Status: "failed", Error: "attach kprobe failed"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(resultFile, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	process, err := executil.New(executil.Spec{Path: "/bin/true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := []MetricSpec{
+		{ProfileType: "cpu", TracerID: "t-0"},
+		{ProfileType: "memory:physical_usage", TracerID: "t-1"},
+		{ProfileType: "offcpu:blocked", TracerID: "t-2"},
+	}
+	publisher := &perIDPublisher{}
+	var recorded []MetricResult
+	exec := newMultiExecutor(process, stream, publisher, "rec-discard", specs, resultFile, func(res []MetricResult) {
+		recorded = res
+	})
+
+	if err := exec.Start(t.Context()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if err := exec.Wait(); err != nil {
+		t.Fatalf("Wait() error = %v", err)
+	}
+
+	if err := exec.Finalize(t.Context(), operation.FinalizeDiscard); err != nil {
+		t.Fatalf("Finalize(FinalizeDiscard) error = %v", err)
+	}
+	if len(publisher.calls) != 0 {
+		t.Fatalf("Publish() calls = %v, want none on FinalizeDiscard", publisher.calls)
+	}
+	if _, err := os.Stat(resultFile); !os.IsNotExist(err) {
+		t.Fatalf("expected result file %s to be removed", resultFile)
+	}
+	if len(recorded) != 3 {
+		t.Fatalf("recorded len = %d, want 3: %+v", len(recorded), recorded)
+	}
+	if recorded[0].Status != "failed" || recorded[0].Error != "profiling aborted" {
+		t.Fatalf("spec 0 = %+v, want failed with 'profiling aborted'", recorded[0])
+	}
+	if recorded[1].Status != "failed" || recorded[1].Error != "attach kprobe failed" {
+		t.Fatalf("spec 1 = %+v, want failed preserving original error", recorded[1])
+	}
+	if recorded[2].Status != "failed" || recorded[2].Error != "profiling aborted" {
+		t.Fatalf("spec 2 = %+v, want failed with 'profiling aborted'", recorded[2])
+	}
+}
+
+type funcResultPublisher struct {
+	publish func(ctx context.Context, requestID string) error
+}
+
+func (p *funcResultPublisher) Publish(ctx context.Context, requestID string) error {
+	return p.publish(ctx, requestID)
+}
+
+func TestExecutorMultiSpecConcurrentPublish(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "ts.sock")
+	stream, err := toolstream.NewServer(sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+
+	process, err := executil.New(executil.Spec{Path: "/bin/true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := []MetricSpec{
+		{ProfileType: "cpu", TracerID: "t-slow"},
+		{ProfileType: "offcpu:blocked", TracerID: "t-fast"},
+	}
+
+	slowStarted := make(chan struct{})
+	fastDone := make(chan struct{})
+	publisher := &funcResultPublisher{
+		publish: func(ctx context.Context, requestID string) error {
+			if requestID == "t-slow" {
+				close(slowStarted)
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			// Wait until t-slow is actively blocked inside Publish to prove concurrency.
+			select {
+			case <-slowStarted:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			close(fastDone)
+			return nil
+		},
+	}
+
+	var recorded []MetricResult
+	exec := newMultiExecutor(process, stream, publisher, "rec-concurrent", specs, "", func(res []MetricResult) {
+		recorded = res
+	})
+
+	if err := exec.Start(t.Context()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	if err := exec.Wait(); err != nil {
+		t.Fatalf("Wait() error = %v", err)
+	}
+
+	for _, tid := range []string{"t-slow", "t-fast"} {
+		client, err := toolstream.NewClient(toolstream.ClientOptions{
+			SockPath: sockPath,
+			ToolName: types.ProfilingToolName,
+			Version:  "1",
+			TaskID:   tid,
+		})
+		if err != nil {
+			t.Fatalf("NewClient(%s): %v", tid, err)
+		}
+		if err := client.End(); err != nil {
+			t.Fatalf("End(%s): %v", tid, err)
+		}
+	}
+
+	finalizeCtx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if err := exec.Finalize(finalizeCtx, operation.FinalizePublish); err != nil {
+		t.Fatalf("Finalize() error = %v, want nil when fast spec succeeds concurrently", err)
+	}
+
+	select {
+	case <-fastDone:
+	default:
+		t.Fatal("expected fast publish to complete while slow publish was blocked")
+	}
+
+	if len(recorded) != 2 {
+		t.Fatalf("recorded len = %d, want 2: %+v", len(recorded), recorded)
+	}
+	if recorded[0].Status != "failed" || !strings.Contains(recorded[0].Error, context.DeadlineExceeded.Error()) {
+		t.Fatalf("spec 0 = %+v, want failed with deadline exceeded", recorded[0])
+	}
+	if recorded[1].Status != "completed" {
+		t.Fatalf("spec 1 = %+v, want completed", recorded[1])
 	}
 }

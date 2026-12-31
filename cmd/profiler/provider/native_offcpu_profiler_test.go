@@ -366,3 +366,71 @@ func TestOffCPUProfileTypeUsesNanosecondsWithoutSampleRate(t *testing.T) {
 	require.Zero(t, opt.SampleRate)
 	require.Equal(t, "process_offcpu:offcpu:nanoseconds:offcpu:nanoseconds", profileType)
 }
+
+func TestAggregateOffCPUBatchRouted(t *testing.T) {
+	mkEvent := func(pid uint32, value int64, kind abi.ProfilerOffCPUEventKind) any {
+		return &abi.ProfilerOffCPUEvent{
+			Base: abi.ProfilerEventBase{
+				PIDTGID:   uint64(pid) << 32,
+				Value:     value,
+				Kernstack: 0,
+				Userstack: -1,
+			},
+			Kind: kind,
+		}
+	}
+
+	batch := []any{
+		mkEvent(100, 10, abi.ProfilerOffCPUEventBlocked),
+		mkEvent(100, 20, abi.ProfilerOffCPUEventRunqueue),
+		mkEvent(100, 30, abi.ProfilerOffCPUEventRunqueuePreempted),
+		mkEvent(100, 40, abi.ProfilerOffCPUEventRunqueueYielded),
+		mkEvent(100, 50, abi.ProfilerOffCPUEventRunqueueMissedWakeup),
+		mkEvent(100, 60, abi.ProfilerOffCPUEventUnknown),
+	}
+
+	var blockedSum, runqueueSum, allSum int64
+	routes := []OffCPURoute{
+		{Phase: profiling.OffCPUPhaseBlocked, Enqueue: func(rec any) { blockedSum += rec.(*stackSample).Value }},
+		{Phase: profiling.OffCPUPhaseRunqueue, Enqueue: func(rec any) { runqueueSum += rec.(*stackSample).Value }},
+		{Phase: profiling.OffCPUPhaseAll, Enqueue: func(rec any) { allSum += rec.(*stackSample).Value }},
+	}
+
+	ringCtx := &ringBufferContext{bpf: stackLookupMissBPF{}, stackMapAID: 1}
+	ringCtx.aggregateOffCPUBatchRouted(batch, routes)
+
+	require.Equal(t, int64(10), blockedSum)
+	require.Equal(t, int64(20+30+40+50), runqueueSum)
+	require.Equal(t, int64(10+20+30+40+50+60), allSum)
+}
+
+func TestValidateMergedOffCPUContexts(t *testing.T) {
+	base := func() *pcontext.ProfilerContext {
+		return &pcontext.ProfilerContext{
+			Type:                profiling.TypeCPU,
+			Mode:                profiling.ModeOffCPU,
+			PIDs:                []int{42},
+			ThreadGroup:         true,
+			CPUIDs:              []int{0, 1},
+			OffCPUMinDurationUS: 1000,
+			OffCPUStatsEnabled:  false,
+		}
+	}
+
+	a, b := base(), base()
+	a.OffCPUPhase = profiling.OffCPUPhaseBlocked
+	b.OffCPUPhase = profiling.OffCPUPhaseRunqueue
+	require.NoError(t, ValidateMergedOffCPUContexts([]*pcontext.ProfilerContext{a, b}))
+
+	mismatchMin := base()
+	mismatchMin.OffCPUMinDurationUS = 2000
+	require.Error(t, ValidateMergedOffCPUContexts([]*pcontext.ProfilerContext{a, mismatchMin}))
+
+	mismatchCPU := base()
+	mismatchCPU.CPUIDs = []int{0}
+	require.Error(t, ValidateMergedOffCPUContexts([]*pcontext.ProfilerContext{a, mismatchCPU}))
+
+	mismatchStats := base()
+	mismatchStats.OffCPUStatsEnabled = true
+	require.Error(t, ValidateMergedOffCPUContexts([]*pcontext.ProfilerContext{a, mismatchStats}))
+}

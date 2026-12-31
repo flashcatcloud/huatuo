@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,14 +34,71 @@ import (
 //go:generate $BPF_COMPILE $BPF_INCLUDE -s $BPF_DIR/native_offcpu_profiler.c -o $BPF_DIR/native_offcpu_profiler.o
 
 const (
+	offCPUPerfBufferSize  = 4096 * 128
 	offCPUCPUSetMapName   = "offcpu_cpu_set"
 	offCPUCPUSetWordBits  = 64
 	offCPUCPUSetWordCount = 128
 )
 
+// OffCPURoute routes decoded off-CPU samples matching Phase to Enqueue when
+// multiple off-CPU specs share a single native_offcpu_profiler.o load.
+type OffCPURoute struct {
+	Phase   profiling.OffCPUPhase
+	Enqueue func(any)
+}
+
 type offCPUStackKey struct {
 	Stack    rawStackIDs
 	Category string
+	Kind     abi.ProfilerOffCPUEventKind
+}
+
+// ValidateMergedOffCPUContexts verifies that all off-CPU specs sharing a single
+// native_offcpu_profiler.o instance agree on BPF-level filter constants.
+func ValidateMergedOffCPUContexts(ctxs []*pcontext.ProfilerContext) error {
+	if len(ctxs) < 2 {
+		return nil
+	}
+	base := ctxs[0]
+	for i, c := range ctxs[1:] {
+		if c.Type != profiling.TypeCPU || c.Mode != profiling.ModeOffCPU {
+			return fmt.Errorf("merged off-CPU spec %d has incompatible type/mode %s/%s", i+1, c.Type, c.Mode)
+		}
+		if c.OffCPUMinDurationUS != base.OffCPUMinDurationUS {
+			return fmt.Errorf("merged off-CPU min-duration mismatch: %d vs %d", base.OffCPUMinDurationUS, c.OffCPUMinDurationUS)
+		}
+		if !slices.Equal(c.CPUIDs, base.CPUIDs) {
+			return fmt.Errorf("merged off-CPU cpuid mismatch: %v vs %v", base.CPUIDs, c.CPUIDs)
+		}
+		if c.OffCPUStatsEnabled != base.OffCPUStatsEnabled {
+			return fmt.Errorf("merged off-CPU stats mismatch: %v vs %v", base.OffCPUStatsEnabled, c.OffCPUStatsEnabled)
+		}
+		if !slices.Equal(c.PIDs, base.PIDs) || c.ContainerID != base.ContainerID || c.ThreadGroup != base.ThreadGroup {
+			return fmt.Errorf("merged off-CPU target mismatch")
+		}
+	}
+	return nil
+}
+
+func offCPUKindMatchesPhase(kind abi.ProfilerOffCPUEventKind, phase profiling.OffCPUPhase) bool {
+	switch phase {
+	case profiling.OffCPUPhaseAll:
+		return true
+	case profiling.OffCPUPhaseBlocked:
+		return kind == abi.ProfilerOffCPUEventBlocked
+	case profiling.OffCPUPhaseRunqueue:
+		switch kind {
+		case abi.ProfilerOffCPUEventRunqueue,
+			abi.ProfilerOffCPUEventRunqueuePreempted,
+			abi.ProfilerOffCPUEventRunqueueYielded,
+			abi.ProfilerOffCPUEventRunqueueMissedWakeup:
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
 }
 
 func nativeOffCPUAttachOptions() []bpf.AttachOption {
@@ -140,7 +198,11 @@ func (p *cpuNativeProfiler) readOffCPUDataLoop(
 
 	for {
 		batch, err := ringCtx.readerA.ReadBatch(func() any { return &abi.ProfilerOffCPUEvent{} })
-		ringCtx.aggregateOffCPUBatch(batch.Events, enqueue)
+		if len(p.offCPURoutes) > 0 {
+			ringCtx.aggregateOffCPUBatchRouted(batch.Events, p.offCPURoutes)
+		} else {
+			ringCtx.aggregateOffCPUBatch(batch.Events, enqueue)
+		}
 
 		if batch.LostSamples != 0 {
 			log.Warnf("off-CPU perf event samples lost: %d", batch.LostSamples)
@@ -166,6 +228,13 @@ func (p *cpuNativeProfiler) readOffCPUDataLoop(
 }
 
 func (r *ringBufferContext) aggregateOffCPUBatch(batch []any, enqueue func(any)) {
+	r.aggregateOffCPUBatchRouted(batch, []OffCPURoute{{Phase: profiling.OffCPUPhaseAll, Enqueue: enqueue}})
+}
+
+func (r *ringBufferContext) aggregateOffCPUBatchRouted(batch []any, routes []OffCPURoute) {
+	if len(routes) == 0 {
+		return
+	}
 	countsByProcess := make(map[processKey]map[offCPUStackKey]int64)
 	for _, record := range batch {
 		event, ok := record.(*abi.ProfilerOffCPUEvent)
@@ -186,6 +255,7 @@ func (r *ringBufferContext) aggregateOffCPUBatch(batch []any, enqueue func(any))
 		}
 		stack := offCPUStackKey{
 			Category: offCPUCategory(event.Kind),
+			Kind:     event.Kind,
 			Stack: rawStackIDs{
 				KernelStackID: event.Base.Kernstack,
 				UserStackID:   event.Base.Userstack,
@@ -197,24 +267,44 @@ func (r *ringBufferContext) aggregateOffCPUBatch(batch []any, enqueue func(any))
 		countsByProcess[process][stack] += event.Base.Value
 	}
 
+	kstackCache := make(map[int32][]string)
+	ustackCache := make(map[userStackCacheKey][]string)
+
 	for process, stacks := range countsByProcess {
 		for stack, duration := range stacks {
-			enqueue(&stackSample{
-				Process: process,
-				StackTrace: symbolizedStackTrace{
-					UserFrames: r.resolveUserStack(
-						r.stackMapAID,
-						stack.Stack.UserStackID,
-						process.PID,
-					),
-					KernelFrames: r.resolveKernelStack(
-						r.stackMapAID,
-						stack.Stack.KernelStackID,
-					),
-				},
-				Value:    duration,
-				Category: stack.Category,
-			})
+			var kframes []string
+			if validateStackID(stack.Stack.KernelStackID) {
+				var ok bool
+				if kframes, ok = kstackCache[stack.Stack.KernelStackID]; !ok {
+					kframes = r.resolveKernelStack(r.stackMapAID, stack.Stack.KernelStackID)
+					kstackCache[stack.Stack.KernelStackID] = kframes
+				}
+			}
+			var uframes []string
+			if validateStackID(stack.Stack.UserStackID) {
+				ukey := userStackCacheKey{PID: process.PID, StackID: stack.Stack.UserStackID}
+				var ok bool
+				if uframes, ok = ustackCache[ukey]; !ok {
+					uframes = r.resolveUserStack(r.stackMapAID, stack.Stack.UserStackID, process.PID)
+					ustackCache[ukey] = uframes
+				}
+			}
+
+			trace := symbolizedStackTrace{
+				UserFrames:   uframes,
+				KernelFrames: kframes,
+			}
+			for _, route := range routes {
+				if route.Enqueue == nil || !offCPUKindMatchesPhase(stack.Kind, route.Phase) {
+					continue
+				}
+				route.Enqueue(&stackSample{
+					Process:    process,
+					StackTrace: trace,
+					Value:      duration,
+					Category:   stack.Category,
+				})
+			}
 		}
 	}
 }

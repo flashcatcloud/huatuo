@@ -193,12 +193,7 @@ func NewProfilerContext(cliCtx *cli.Context, logBuf *bytes.Buffer) (*ProfilerCon
 	return profilerContext, nil
 }
 
-func initToolstreamClient(cliCtx *cli.Context, format output.OutputFormat) (*toolstream.Client, error) {
-	if format != output.FormatRemote {
-		return nil, nil
-	}
-
-	sockPath := cliCtx.String("output-storage")
+func NewToolstreamClient(sockPath, tracerID string) (*toolstream.Client, error) {
 	if sockPath == "" {
 		return nil, fmt.Errorf("--output-storage is required when --output-format=remote")
 	}
@@ -207,13 +202,106 @@ func initToolstreamClient(cliCtx *cli.Context, format output.OutputFormat) (*too
 		SockPath: sockPath,
 		ToolName: types.ProfilingToolName,
 		Version:  "1",
-		TaskID:   cliCtx.String("tracer-id"),
+		TaskID:   tracerID,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("toolstream connect %s: %w", sockPath, err)
 	}
 
 	return client, nil
+}
+
+// NewMultiBaseProfilerContext initializes shared signal handling and target
+// configuration for multi-spec native profiling without parsing single-spec
+// --type/--mode flags or opening a single toolstream client.
+func NewMultiBaseProfilerContext(cliCtx *cli.Context, logBuf *bytes.Buffer) (*ProfilerContext, error) {
+	ctx, cancel := context.WithCancel(cliCtx.Context)
+
+	sigCh, err := psignal.SetupSignals()
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("failed to setup signals: %w", err)
+	}
+	var cancelOnce sync.Once
+	listenerDone := make(chan struct{})
+	cancelProfiler := func() {
+		cancelOnce.Do(func() {
+			psignal.StopSignals(sigCh)
+			cancel()
+			<-listenerDone
+		})
+	}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			cancelProfiler()
+		}
+	}()
+
+	go func() {
+		defer close(listenerDone)
+		sig, err := psignal.ListenSignalAndCancel(ctx, sigCh, cancel)
+		if err != nil {
+			fmt.Fprintf(logBuf, "[signal] error: %v\n", err)
+		}
+		if sig != nil {
+			fmt.Fprintf(logBuf, "[signal] caught signal: %s, canceling context\n", sig)
+		}
+	}()
+
+	var cpuIDs []int
+	if cpuidStr := cliCtx.String("cpuid"); cpuidStr != "" {
+		cpuIDs, err = parseCPUIDList(cpuidStr)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	pids, err := ParsePIDs(cliCtx.String("pid"))
+	if err != nil {
+		return nil, err
+	}
+	language, err := profiling.ParseLanguage(cliCtx.String("language"))
+	if err != nil {
+		return nil, err
+	}
+
+	profilerContext := &ProfilerContext{
+		Ctx:    ctx,
+		Cancel: cancelProfiler,
+		Cli:    cliCtx,
+
+		PIDs:                 pids,
+		Freq:                 cliCtx.Int("freq"),
+		FreqExplicit:         cliCtx.IsSet("freq"),
+		Duration:             cliCtx.Int("duration"),
+		MaxProfilerProcesses: cliCtx.Int("max-concurrent-procs"),
+		AggrInterval:         cliCtx.Int("aggr-interval"),
+		CPUIDs:               cpuIDs,
+		RequireHardwarePMU:   cliCtx.Bool("require-hardware-pmu"),
+
+		ServerAddress:             cliCtx.String("huatuo-api-address"),
+		Language:                  language,
+		ContainerID:               cliCtx.String("container-id"),
+		ExecPath:                  cliCtx.String("binary-match-path"),
+		ThreadGroup:               cliCtx.Bool("thread-group"),
+		ToolDir:                   cliCtx.String("tool-path"),
+		LogBpfDebug:               cliCtx.Bool("log-bpf-debug"),
+		OutputPath:                cliCtx.String("output-path"),
+		OutputFormat:              output.OutputFormat(cliCtx.String("output-format")),
+		OffCPUMinDurationUS:       cliCtx.Uint64("offcpu-min-duration-us"),
+		OffCPUStatsEnabled:        cliCtx.Bool("offcpu-stats"),
+		PhysicalMemoryProbability: cliCtx.Uint("physical-memory-probability"),
+	}
+	succeeded = true
+	return profilerContext, nil
+}
+
+func initToolstreamClient(cliCtx *cli.Context, format output.OutputFormat) (*toolstream.Client, error) {
+	if format != output.FormatRemote {
+		return nil, nil
+	}
+	return NewToolstreamClient(cliCtx.String("output-storage"), cliCtx.String("tracer-id"))
 }
 
 func parseCPUIDList(s string) ([]int, error) {

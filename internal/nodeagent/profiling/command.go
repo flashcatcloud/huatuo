@@ -24,10 +24,47 @@ import (
 )
 
 func buildCommand(request *StartRequest, config *Config) (executil.Spec, error) {
+	return buildCommandWithResultFile(request, config, "")
+}
+
+func buildCommandWithResultFile(request *StartRequest, config *Config, resultFile string) (executil.Spec, error) {
 	durationSeconds := int64(request.Duration / time.Second)
 	aggregationInterval := min(config.AggregationInterval, request.Duration)
 	if request.Spec.Language == profilingdomain.LanguagePython {
 		aggregationInterval = request.Duration
+	}
+
+	if len(request.Specs) > 0 {
+		args := []string{
+			"--language", string(request.Spec.Language),
+			"--duration", strconv.FormatInt(durationSeconds, 10),
+			"--aggr-interval", strconv.FormatInt(int64(aggregationInterval/time.Second), 10),
+			"--max-concurrent-procs", strconv.Itoa(config.MaxConcurrentProcesses),
+			"--output-format", "remote",
+			"--output-storage", config.ToolstreamSocketPath,
+			"--huatuo-api-address", config.NodeAPIAddress,
+			"--tool-path", config.ToolDir,
+		}
+		if request.HostPID > 0 {
+			args = append(args, "--pid", strconv.Itoa(request.HostPID), "--thread-group")
+		}
+		if request.Scope == observation.ScopeContainer {
+			args = append(args, "--container-id", request.ContainerID, "--thread-group")
+		}
+		if request.Freq > 0 {
+			args = append(args, "--freq", strconv.Itoa(request.Freq))
+		}
+		for _, spec := range request.Specs {
+			args = append(args, "--spec", spec.ProfileType+"="+spec.TracerID)
+		}
+		if resultFile != "" {
+			args = append(args, "--result-file", resultFile)
+		}
+		return executil.Spec{
+			Path:           config.ProfilerPath,
+			Args:           args,
+			MaxStdoutBytes: config.CommandOutputLimitBytes,
+		}, nil
 	}
 
 	args := []string{

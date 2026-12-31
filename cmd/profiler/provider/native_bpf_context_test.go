@@ -22,6 +22,9 @@ import (
 	"github.com/ccfos/huatuo/internal/bpf"
 	"github.com/ccfos/huatuo/internal/bpf/abi"
 	"github.com/ccfos/huatuo/internal/profiler/bpfmap"
+	"github.com/ccfos/huatuo/internal/profiler/registry"
+	"github.com/ccfos/huatuo/internal/symbol"
+	"github.com/ccfos/huatuo/pkg/profiling"
 )
 
 type closeBPFStub struct {
@@ -206,5 +209,54 @@ func TestDrainFrozenRingBufferContinuesAfterSamplesLost(t *testing.T) {
 	}
 	if value := bpfStub.values[bpfmap.SampleCountAIdx]; value != 0 {
 		t.Fatalf("sample count after drain = %d, want 0", value)
+	}
+}
+
+func TestPerfBufferSizes(t *testing.T) {
+	if onCPUPerfBufferSize != 4096*64 {
+		t.Fatalf("onCPUPerfBufferSize = %d, want %d", onCPUPerfBufferSize, 4096*64)
+	}
+	if offCPUPerfBufferSize != 4096*128 {
+		t.Fatalf("offCPUPerfBufferSize = %d, want %d", offCPUPerfBufferSize, 4096*128)
+	}
+	if memPerfBufferSize != 4096*128 {
+		t.Fatalf("memPerfBufferSize = %d, want %d", memPerfBufferSize, 4096*128)
+	}
+}
+
+func TestRingBufferContextDoesNotCloseSharedUsym(t *testing.T) {
+	shared := symbol.NewUsymResolver()
+	defer shared.Close()
+
+	readerA := &frozenRingReaderStub{}
+	ringCtx := &ringBufferContext{
+		readerA:  readerA,
+		usym:     shared,
+		ownsUsym: false,
+	}
+	ringCtx.Close()
+	if !readerA.closed {
+		t.Fatal("expected readerA to be closed")
+	}
+	// Shared resolver must remain usable (not closed) after ringCtx.Close().
+	if frames := shared.UsymStackStrs(uint32(99999998), []uint64{0x1}, 1); len(frames) != 1 {
+		t.Fatalf("expected shared resolver to stay open, got %v", frames)
+	}
+}
+
+func TestNativeProfilersProvideNewImpl(t *testing.T) {
+	for _, typ := range []profiling.Type{profiling.TypeCPU, profiling.TypeMemory} {
+		meta, err := registry.Get(profiling.ImplementationNative, typ)
+		if err != nil {
+			t.Fatalf("registry.Get(native, %s): %v", typ, err)
+		}
+		if meta.NewImpl == nil {
+			t.Fatalf("native/%s meta.NewImpl is nil", typ)
+		}
+		p1 := meta.NewProfiler()
+		p2 := meta.NewProfiler()
+		if p1 == p2 {
+			t.Fatalf("native/%s NewProfiler returned identical pointers", typ)
+		}
 	}
 }
