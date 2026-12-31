@@ -34,10 +34,10 @@ func writeFolded(dir string, f output.Formatter) error {
 
 	if err := f.Write(file); err != nil {
 		_ = file.Close()
-		return fmt.Errorf("failed to write folded data: %w", err)
+		return fmt.Errorf("write folded data: %w", err)
 	}
 	if err := file.Close(); err != nil {
-		return fmt.Errorf("failed to close folded output file: %w", err)
+		return fmt.Errorf("close folded output file: %w", err)
 	}
 
 	log.WithField("path", file.Name()).Infof("profiling data written")
@@ -54,10 +54,10 @@ func writeFlameGraph(dir string, f output.Formatter) error {
 
 	if err := f.Write(file); err != nil {
 		_ = file.Close()
-		return fmt.Errorf("failed to render flame graph: %w", err)
+		return fmt.Errorf("render flame graph: %w", err)
 	}
 	if err := file.Close(); err != nil {
-		return fmt.Errorf("failed to close flame graph output file: %w", err)
+		return fmt.Errorf("close flame graph output file: %w", err)
 	}
 
 	log.WithField("path", file.Name()).Infof("flame graph written")

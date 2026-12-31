@@ -47,6 +47,23 @@ func runBefore(ctx *cli.Context) error {
 		return err
 	}
 
+	if len(ctx.StringSlice("spec")) > 0 {
+		if err := validateMultiSpecCLI(ctx); err != nil {
+			return err
+		}
+		closer, err := setupLogging(loggingOpts)
+		if err != nil {
+			return err
+		}
+		if closer != nil {
+			if ctx.App.Metadata == nil {
+				ctx.App.Metadata = make(map[string]any)
+			}
+			ctx.App.Metadata[loggingCloserKey] = closer
+		}
+		return nil
+	}
+
 	if ctx.String("type") == "" || ctx.String("language") == "" {
 		return fmt.Errorf("missing required flags: --type and --language")
 	}
@@ -228,7 +245,7 @@ func validateCommonOptions(ctx *cli.Context) error {
 	if ctx.String("output-format") == "remote" && ctx.String("output-storage") == "" {
 		return fmt.Errorf("--output-storage must not be empty when --output-format=remote")
 	}
-	if ctx.String("output-format") == "remote" && ctx.String("tracer-id") == "" {
+	if ctx.String("output-format") == "remote" && len(ctx.StringSlice("spec")) == 0 && ctx.String("tracer-id") == "" {
 		return fmt.Errorf("--tracer-id must not be empty when --output-format=remote")
 	}
 	if err := validateOutputFormat(ctx.String("output-format")); err != nil {

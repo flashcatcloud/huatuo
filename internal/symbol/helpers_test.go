@@ -15,6 +15,7 @@
 package symbol
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -63,15 +64,19 @@ func bytesFramesToStrings(frames [][]byte) []string {
 
 func setTestXfsMounts(t *testing.T, xfsMounts []string) {
 	t.Helper()
+	mountsMu.Lock()
 	originalMounts := mounts
 	originalInited := mountsInited
 
 	mounts = append([]string{}, xfsMounts...)
 	mountsInited = true
+	mountsMu.Unlock()
 
 	t.Cleanup(func() {
+		mountsMu.Lock()
 		mounts = originalMounts
 		mountsInited = originalInited
+		mountsMu.Unlock()
 	})
 }
 
@@ -86,7 +91,14 @@ func setupHostProcessProcFS(t *testing.T, tmpRoot string, pid uint32) {
 	pidNSDir := filepath.Join(pidDir, "ns")
 	mustMkdirAll(t, hostNSDir)
 	mustMkdirAll(t, pidNSDir)
-	mustSymlink(t, sharedMountNS, filepath.Join(hostNSDir, "mnt"))
-	mustSymlink(t, sharedMountNS, filepath.Join(pidNSDir, "mnt"))
+	hostNSLink := filepath.Join(hostNSDir, "mnt")
+	if _, err := os.Lstat(hostNSLink); errors.Is(err, os.ErrNotExist) {
+		mustSymlink(t, sharedMountNS, hostNSLink)
+	} else if err != nil {
+		t.Fatalf("Lstat(%q): %v", hostNSLink, err)
+	}
+	if pid != 1 {
+		mustSymlink(t, sharedMountNS, filepath.Join(pidNSDir, "mnt"))
+	}
 	mustWriteFile(t, filepath.Join(pidDir, "cgroup"), "0::/user.slice/user-1000.slice\n")
 }

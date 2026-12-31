@@ -131,7 +131,7 @@ func TestPythonCPUProfilerReadDataLoopUsesOnlyMemfdSamples(t *testing.T) {
 }
 
 func TestRunPySpyPreservesExitError(t *testing.T) {
-	results := runPySpy(t.Context(), []int{123}, 1, 99, writeFakePySpy(t, "partial 3\n", 7))
+	results := runPySpy(t.Context(), []int{123}, 1, 99, writeFakePySpy(t, "partial 3\n", 7), 0, 0)
 	require.Len(t, results, 1)
 	var exitErr *exec.ExitError
 	if !errors.As(results[0].Err, &exitErr) || exitErr.ExitCode() != 7 {
@@ -355,19 +355,10 @@ wait $!
 }
 
 func TestPythonWallClockSIGKILLRejectsPartialSamplesWithoutSummary(t *testing.T) {
-	origSlack := pySpyWallClockSlack
-	origGrace := pySpyStopGracePeriod
-	pySpyWallClockSlack = 100 * time.Millisecond
-	pySpyStopGracePeriod = 200 * time.Millisecond
-	t.Cleanup(func() {
-		pySpyWallClockSlack = origSlack
-		pySpyStopGracePeriod = origGrace
-	})
-
 	dir := writeFakePySpy(t, "", 0)
 	path := filepath.Join(dir, "py-spy")
 	// Ignore SIGINT and write partial data without emitting the completion summary,
-	// forcing executil.Run to escalate to SIGKILL after pySpyStopGracePeriod.
+	// forcing executil.Run to escalate to SIGKILL after stopGracePeriod.
 	script := `#!/bin/sh
 set -eu
 out=""
@@ -382,7 +373,14 @@ sleep 30
 `
 	require.NoError(t, os.WriteFile(path, []byte(script), 0o700))
 
-	p := &pythonCPUProfiler{duration: 1, freq: 99, toolPath: dir, pids: []int{123}}
+	p := &pythonCPUProfiler{
+		duration:        1,
+		freq:            99,
+		toolPath:        dir,
+		pids:            []int{123},
+		wallClockSlack:  100 * time.Millisecond,
+		stopGracePeriod: 200 * time.Millisecond,
+	}
 	var got []profiler.SampleOutput
 	err := p.ReadDataLoop(t.Context(), func(v any) {
 		got = append(got, v.(profiler.SampleOutput))

@@ -23,9 +23,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/ianlancetaylor/demangle"
 
@@ -88,6 +90,7 @@ type (
 )
 
 var (
+	mountsMu sync.Mutex
 	// mounts caches the discovered XFS mount points used to disambiguate
 	// inode-only cache keys in multi-mount container environments.
 	mounts = []string{}
@@ -643,13 +646,21 @@ func xfsMountPoints() ([]string, error) {
 }
 
 func initXfsMounts() error {
+	_, err := getXfsMounts()
+	return err
+}
+
+func getXfsMounts() ([]string, error) {
+	mountsMu.Lock()
+	defer mountsMu.Unlock()
+
 	if mountsInited {
-		return nil
+		return slices.Clone(mounts), nil
 	}
 
 	xfsMounts, err := xfsMountPoints()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if selfInContainer, _ := process.IsInContainer(os.Getpid()); selfInContainer {
@@ -663,7 +674,7 @@ func initXfsMounts() error {
 	mounts = xfsMounts
 	mountsInited = true
 	log.Infof("symbol: discovered %d xfs mount(s): %v", len(mounts), mounts)
-	return nil
+	return slices.Clone(mounts), nil
 }
 
 func xfsMountPointsFromHost() ([]string, error) {
@@ -699,10 +710,11 @@ func xfsMountPointsFromHost() ([]string, error) {
 }
 
 func countXfsMounts() (int, error) {
-	if err := initXfsMounts(); err != nil {
+	xfsMounts, err := getXfsMounts()
+	if err != nil {
 		return 0, err
 	}
-	return len(mounts), nil
+	return len(xfsMounts), nil
 }
 
 func matchXfsMount(path string, xfsMounts []string) (string, error) {

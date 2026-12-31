@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/ccfos/huatuo/internal/log"
 	"github.com/ccfos/huatuo/internal/process"
@@ -38,6 +39,8 @@ type executableCache struct {
 }
 
 type elfSymbolCache struct {
+	mu            sync.Mutex
+	closed        bool
 	large         *compactELF
 	triedLarge    bool
 	state         *elfSymbolParseState
@@ -57,13 +60,19 @@ type cacheKey struct {
 }
 
 // UsymResolver resolves user-space stack addresses to symbol names across pids.
-// It is not safe for concurrent use.
+// It is safe for concurrent use; outer cache maps are protected by mu, slow
+// /proc and ELF loading is serialized per PID without holding mu, and each
+// elfSymbolCache serializes its own symbol table updates and close lifecycle.
 type UsymResolver struct {
+	mu              sync.RWMutex
+	closed          bool
 	exeCache        map[cacheKey]*executableCache
 	processes       map[uint32]processELF
 	libCaches       map[cacheKey]*elfSymbolCache
 	libKeys         map[string]cacheKey // libpath → cachekey
 	procmaps        map[uint32]sections
+	pidLocks        map[uint32]*sync.Mutex
+	namesMu         sync.RWMutex
 	names           map[string]string
 	elfSymbolLimits ELFSymbolLimits
 }
@@ -86,6 +95,7 @@ func NewUsymResolver(options ...UsymResolverOption) *UsymResolver {
 		libCaches:       make(map[cacheKey]*elfSymbolCache),
 		libKeys:         make(map[string]cacheKey),
 		procmaps:        make(map[uint32]sections),
+		pidLocks:        make(map[uint32]*sync.Mutex),
 		names:           make(map[string]string),
 		elfSymbolLimits: DefaultELFSymbolLimits(),
 	}
@@ -93,6 +103,26 @@ func NewUsymResolver(options ...UsymResolverOption) *UsymResolver {
 		option(r)
 	}
 	return r
+}
+
+func (r *UsymResolver) pidLock(pid uint32) *sync.Mutex {
+	r.mu.RLock()
+	lock, ok := r.pidLocks[pid]
+	r.mu.RUnlock()
+	if ok {
+		return lock
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.pidLocks == nil {
+		r.pidLocks = make(map[uint32]*sync.Mutex)
+	}
+	if lock, ok = r.pidLocks[pid]; ok {
+		return lock
+	}
+	lock = &sync.Mutex{}
+	r.pidLocks[pid] = lock
+	return lock
 }
 
 // UsymStackBytes resolves user-space stack addresses into byte frames (innermost first).
@@ -159,18 +189,28 @@ type pendingELFPCs struct {
 
 func (r *UsymResolver) resolveAddrs(pid uint32, addrs []uint64) []string {
 	result := slices.Repeat([]string{failFrame("elf-load-fail", "")}, len(addrs))
-	cache, err := r.loadElfCaches(pid)
+	cache, path, err := r.loadElfCachesWithPath(pid)
 	if err != nil {
 		return result
 	}
 
+	var procMaps sections
+	var procMapsLoaded bool
+	var procMapsErr error
+	getProcMaps := func() (sections, error) {
+		if !procMapsLoaded {
+			procMaps, procMapsErr = r.loadProcMapsSections(pid)
+			procMapsLoaded = true
+		}
+		return procMaps, procMapsErr
+	}
+
 	groups := make(map[string]*pendingELFPCs)
+	module := strings.TrimPrefix(path, procfs.Path(fmt.Sprintf("%d/root", pid)))
 	for index, addr := range addrs {
-		path := r.processes[pid].path
-		module := strings.TrimPrefix(path, procfs.Path(fmt.Sprintf("%d/root", pid)))
 		if cache.typ == elf.ET_DYN && module != "" {
-			if err = r.loadProcMaps(pid); err == nil {
-				if m := r.procmaps[pid].find(addr); m != nil && m.Pathname == module {
+			if maps, mapErr := getProcMaps(); mapErr == nil {
+				if m := maps.find(addr); m != nil && m.Pathname == module {
 					baseAddr := uint64(m.StartAddr) - uint64(m.Offset)
 					addPendingELFPC(groups, path, &cache.symbols, addr-baseAddr+cache.loadOffset, index, failFrame("elf-no-sym", ""))
 					continue
@@ -182,11 +222,12 @@ func (r *UsymResolver) resolveAddrs(pid uint32, addrs []uint64) []string {
 			continue
 		}
 
-		if err = r.loadProcMaps(pid); err != nil {
+		maps, mapErr := getProcMaps()
+		if mapErr != nil {
 			result[index] = failFrame("procmap-fail", "")
 			continue
 		}
-		m := r.procmaps[pid].find(addr)
+		m := maps.find(addr)
 		if m == nil {
 			result[index] = failFrame("proc-unmapped", "")
 			continue
@@ -242,15 +283,26 @@ func (r *UsymResolver) fillELFFrames(result []string, group *pendingELFPCs, name
 }
 
 func (r *UsymResolver) displayName(name string) string {
-	if display, ok := r.names[name]; ok {
+	r.namesMu.RLock()
+	display, ok := r.names[name]
+	r.namesMu.RUnlock()
+	if ok {
 		return display
 	}
-	display := demangleSymbolName(name)
+	display = demangleSymbolName(name)
+	r.namesMu.Lock()
+	if r.names == nil {
+		r.names = make(map[string]string)
+	}
 	r.names[name] = display
+	r.namesMu.Unlock()
 	return display
 }
 
 func (r *UsymResolver) resolveELFPCs(path string, cache *elfSymbolCache, pcs []uint64) (map[uint64]string, error) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+
 	result := make(map[uint64]string, len(pcs))
 	for _, pc := range pcs {
 		if name := cache.namesByELFPC[pc]; name != "" {
@@ -258,7 +310,7 @@ func (r *UsymResolver) resolveELFPCs(path string, cache *elfSymbolCache, pcs []u
 		}
 	}
 	unresolved := unresolvedELFPCs(pcs, result)
-	if len(unresolved) == 0 {
+	if len(unresolved) == 0 || cache.closed {
 		return result, nil
 	}
 	f, err := elf.Open(path)
@@ -343,30 +395,66 @@ func unresolvedELFPCs(pcs []uint64, cached map[uint64]string) []uint64 {
 }
 
 func (r *UsymResolver) loadElfCaches(pid uint32) (*executableCache, error) {
-	if process, ok := r.processes[pid]; ok {
-		if cache, ok := r.exeCache[process.cacheKey]; ok {
-			return cache, nil
+	cache, _, err := r.loadElfCachesWithPath(pid)
+	return cache, err
+}
+
+func (r *UsymResolver) loadElfCachesWithPath(pid uint32) (*executableCache, string, error) {
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return nil, "", errors.New("usym resolver closed")
+	}
+	if proc, ok := r.processes[pid]; ok {
+		if cache, ok := r.exeCache[proc.cacheKey]; ok {
+			r.mu.RUnlock()
+			return cache, proc.path, nil
 		}
 	}
+	r.mu.RUnlock()
+
+	pidMu := r.pidLock(pid)
+	pidMu.Lock()
+	defer pidMu.Unlock()
+
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return nil, "", errors.New("usym resolver closed")
+	}
+	if proc, ok := r.processes[pid]; ok {
+		if cache, ok := r.exeCache[proc.cacheKey]; ok {
+			r.mu.RUnlock()
+			return cache, proc.path, nil
+		}
+	}
+	r.mu.RUnlock()
 
 	path, err := r.exePath(pid)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	key, err := r.exeCacheKey(pid, path)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	cache, ok := r.exeCache[key]
-	if ok {
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, "", errors.New("usym resolver closed")
+	}
+	if cache, ok := r.exeCache[key]; ok {
 		r.processes[pid] = processELF{cacheKey: key, path: path}
-		return cache, nil
+		r.mu.Unlock()
+		return cache, path, nil
 	}
+	r.mu.Unlock()
 
 	f, err := elf.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("elf.Open %q: %w", path, err)
+		return nil, "", fmt.Errorf("elf.Open %q: %w", path, err)
 	}
 	defer f.Close()
 
@@ -380,7 +468,7 @@ func (r *UsymResolver) loadElfCaches(pid uint32) (*executableCache, error) {
 	}
 	secs.sort()
 
-	cache = &executableCache{
+	cache := &executableCache{
 		sections: secs,
 		typ:      f.Type,
 		symbols:  elfSymbolCache{state: newELFSymbolParseState(r.elfSymbolLimits)},
@@ -394,42 +482,103 @@ func (r *UsymResolver) loadElfCaches(pid uint32) (*executableCache, error) {
 			break
 		}
 	}
-	r.exeCache[key] = cache
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, "", errors.New("usym resolver closed")
+	}
+	if existing, ok := r.exeCache[key]; ok {
+		cache = existing
+	} else {
+		r.exeCache[key] = cache
+	}
 	r.processes[pid] = processELF{cacheKey: key, path: path}
-	return cache, nil
+	r.mu.Unlock()
+	return cache, path, nil
 }
 
 func (r *UsymResolver) loadProcMaps(pid uint32) error {
-	_, ok := r.procmaps[pid]
-	if ok {
-		return nil
+	_, err := r.loadProcMapsSections(pid)
+	return err
+}
+
+func (r *UsymResolver) loadProcMapsSections(pid uint32) (sections, error) {
+	r.mu.RLock()
+	if maps, ok := r.procmaps[pid]; ok {
+		r.mu.RUnlock()
+		return maps, nil
 	}
+	r.mu.RUnlock()
+
+	pidMu := r.pidLock(pid)
+	pidMu.Lock()
+	defer pidMu.Unlock()
+
+	r.mu.RLock()
+	if maps, ok := r.procmaps[pid]; ok {
+		r.mu.RUnlock()
+		return maps, nil
+	}
+	r.mu.RUnlock()
 
 	maps, err := parseMaps(pid)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	r.mu.Lock()
 	r.procmaps[pid] = maps
-	return nil
+	r.mu.Unlock()
+	return maps, nil
 }
 
 func (r *UsymResolver) loadLibCache(pid uint32, libPath string) (*elfSymbolCache, error) {
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return nil, errors.New("usym resolver closed")
+	}
 	if key, ok := r.libKeys[libPath]; ok {
 		if cache, ok := r.libCaches[key]; ok {
+			r.mu.RUnlock()
 			return cache, nil
 		}
 	}
+	r.mu.RUnlock()
+
+	pidMu := r.pidLock(pid)
+	pidMu.Lock()
+	defer pidMu.Unlock()
+
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return nil, errors.New("usym resolver closed")
+	}
+	if key, ok := r.libKeys[libPath]; ok {
+		if cache, ok := r.libCaches[key]; ok {
+			r.mu.RUnlock()
+			return cache, nil
+		}
+	}
+	r.mu.RUnlock()
 
 	key, err := r.libCacheKey(pid, libPath)
 	if err != nil {
 		return nil, err
 	}
 
-	cache, ok := r.libCaches[key]
-	if ok {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, errors.New("usym resolver closed")
+	}
+	if cache, ok := r.libCaches[key]; ok {
 		r.libKeys[libPath] = key
+		r.mu.Unlock()
 		return cache, nil
 	}
+	r.mu.Unlock()
 
 	f, err := elf.Open(libPath)
 	if err != nil {
@@ -437,9 +586,19 @@ func (r *UsymResolver) loadLibCache(pid uint32, libPath string) (*elfSymbolCache
 	}
 	_ = f.Close()
 
-	cache = &elfSymbolCache{state: newELFSymbolParseState(r.elfSymbolLimits)}
-	r.libCaches[key] = cache
+	cache := &elfSymbolCache{state: newELFSymbolParseState(r.elfSymbolLimits)}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return nil, errors.New("usym resolver closed")
+	}
+	if existing, ok := r.libCaches[key]; ok {
+		cache = existing
+	} else {
+		r.libCaches[key] = cache
+	}
 	r.libKeys[libPath] = key
+	r.mu.Unlock()
 	return cache, nil
 }
 
@@ -485,11 +644,11 @@ func (r *UsymResolver) libCacheKey(pid uint32, libPath string) (cacheKey, error)
 }
 
 func (r *UsymResolver) mountKeyForPID(pid uint32, hostPath string) (string, error) {
-	count, err := countXfsMounts()
+	xfsMounts, err := getXfsMounts()
 	if err != nil {
 		return "", err
 	}
-	if count < 2 {
+	if len(xfsMounts) < 2 {
 		return "", nil
 	}
 
@@ -498,31 +657,43 @@ func (r *UsymResolver) mountKeyForPID(pid uint32, hostPath string) (string, erro
 		return "", err
 	}
 	if !inContainer {
-		return matchXfsMount(hostPath, mounts)
+		return matchXfsMount(hostPath, xfsMounts)
 	}
 
-	if process, ok := r.processes[pid]; ok {
-		return process.cacheKey.mountKey, nil
+	r.mu.RLock()
+	proc, ok := r.processes[pid]
+	r.mu.RUnlock()
+	if ok {
+		return proc.cacheKey.mountKey, nil
 	}
 	lowerDir, err := lowerDirFromMountInfo(pid)
 	if err != nil {
 		return "", err
 	}
-	return matchXfsMount(lowerDir, mounts)
+	return matchXfsMount(lowerDir, xfsMounts)
 }
 
 // Close releases descriptors used to read sampled names in large binaries.
+// It is safe to call concurrently with Resolve and is idempotent.
 func (r *UsymResolver) Close() {
+	r.mu.Lock()
+	r.closed = true
+	caches := make([]*elfSymbolCache, 0, len(r.exeCache)+len(r.libCaches))
 	for _, c := range r.exeCache {
-		if c.symbols.large != nil {
-			c.symbols.large.file.Close()
-			c.symbols.large = nil
-		}
+		caches = append(caches, &c.symbols)
 	}
 	for _, c := range r.libCaches {
+		caches = append(caches, c)
+	}
+	r.mu.Unlock()
+
+	for _, c := range caches {
+		c.mu.Lock()
+		c.closed = true
 		if c.large != nil {
-			c.large.file.Close()
+			_ = c.large.file.Close()
 			c.large = nil
 		}
+		c.mu.Unlock()
 	}
 }

@@ -874,3 +874,31 @@ func TestDefaultBPF_CloseWaitsForOperation(t *testing.T) {
 		t.Fatal("Close() did not return after the operation completed")
 	}
 }
+
+func TestFilterMapReplacements(t *testing.T) {
+	mapA := &ebpf.Map{}
+	mapB := &ebpf.Map{}
+	specMaps := map[string]*ebpf.MapSpec{
+		"stack_map_a": {Name: "stack_map_a"},
+		"other_map":   {Name: "other_map"},
+	}
+
+	got := filterMapReplacements(specMaps, map[string]*ebpf.Map{
+		"stack_map_a": mapA,
+		"stack_map_b": mapB,
+		"nil_map":     nil,
+	})
+	require.Len(t, got, 1)
+	require.Same(t, mapA, got["stack_map_a"])
+	require.Nil(t, filterMapReplacements(specMaps, nil))
+	require.Empty(t, filterMapReplacements(specMaps, map[string]*ebpf.Map{"stack_map_b": mapB}))
+}
+
+func TestSharedStackMapSpec(t *testing.T) {
+	spec := sharedStackMapSpec("stack_map_a")
+	require.Equal(t, "stack_map_a", spec.Name)
+	require.Equal(t, ebpf.StackTrace, spec.Type)
+	require.Equal(t, uint32(4), spec.KeySize)
+	require.Equal(t, uint32(127*8), spec.ValueSize)
+	require.Equal(t, uint32(65536), spec.MaxEntries)
+}

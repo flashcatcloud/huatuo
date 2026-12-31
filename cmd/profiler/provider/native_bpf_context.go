@@ -24,8 +24,11 @@ import (
 	"github.com/ccfos/huatuo/internal/bpf/abi"
 	"github.com/ccfos/huatuo/internal/log"
 	"github.com/ccfos/huatuo/internal/profiler/bpfmap"
+	"github.com/ccfos/huatuo/internal/profiler/registry"
 	"github.com/ccfos/huatuo/internal/symbol"
 	"github.com/ccfos/huatuo/pkg/types"
+
+	"github.com/cilium/ebpf"
 )
 
 // drainInterval paces ring-buffer reads. The BPF program writes events to ring A
@@ -37,6 +40,20 @@ const drainInterval = 100 * time.Millisecond
 // Zero is a valid key; only negative values indicate lookup errors.
 func validateStackID(stackID int32) bool {
 	return stackID >= 0
+}
+
+// sharedNativeResourceConsumer is implemented by native eBPF profilers that
+// support sharing stack maps and a UsymResolver across multiple concurrent specs.
+type sharedNativeResourceConsumer interface {
+	SetSharedNativeResources(stackMaps map[string]*ebpf.Map, usym *symbol.UsymResolver)
+}
+
+// ConfigureSharedNativeResources injects shared BPF stack maps and a shared
+// UsymResolver into a native profiler instance when supported.
+func ConfigureSharedNativeResources(p registry.Profiler, stackMaps map[string]*ebpf.Map, usym *symbol.UsymResolver) {
+	if consumer, ok := p.(sharedNativeResourceConsumer); ok {
+		consumer.SetSharedNativeResources(stackMaps, usym)
+	}
 }
 
 // ringBufferContext holds the shared ring buffer state for A/B buffer management.
@@ -51,6 +68,7 @@ type ringBufferContext struct {
 	stackMapBID        uint32
 	needsFallback      bool // true for memory retained mode, false for CPU/non-retained
 	usym               *symbol.UsymResolver
+	ownsUsym           bool
 }
 
 // newRingBufferContext initializes the ring buffer infrastructure for dual-buffer profiling.
@@ -58,6 +76,16 @@ type ringBufferContext struct {
 // The returned context can be used throughout the profiler's lifetime without passing individual components.
 // needsFallback: true for memory retained mode (requires dual-stack-map fallback), false for others.
 func newRingBufferContext(b bpf.BPF, ctx context.Context, bufferSize int, needsFallback bool) (*ringBufferContext, error) {
+	return newRingBufferContextWithUsym(b, ctx, bufferSize, needsFallback, nil)
+}
+
+func newRingBufferContextWithUsym(
+	b bpf.BPF,
+	ctx context.Context,
+	bufferSize int,
+	needsFallback bool,
+	sharedUsym *symbol.UsymResolver,
+) (*ringBufferContext, error) {
 	readerA, err := b.EventPipeByName(ctx, "profiler_output_a", uint32(bufferSize))
 	if err != nil {
 		return nil, fmt.Errorf("create readerA: %w", err)
@@ -69,6 +97,13 @@ func newRingBufferContext(b bpf.BPF, ctx context.Context, bufferSize int, needsF
 		return nil, fmt.Errorf("create readerB: %w", err)
 	}
 
+	usym := sharedUsym
+	ownsUsym := false
+	if usym == nil {
+		usym = symbol.NewUsymResolver()
+		ownsUsym = true
+	}
+
 	return &ringBufferContext{
 		bpf:                b,
 		readerA:            readerA,
@@ -77,7 +112,8 @@ func newRingBufferContext(b bpf.BPF, ctx context.Context, bufferSize int, needsF
 		stackMapAID:        b.MapIDByName("stack_map_a"),
 		stackMapBID:        b.MapIDByName("stack_map_b"),
 		needsFallback:      needsFallback,
-		usym:               symbol.NewUsymResolver(),
+		usym:               usym,
+		ownsUsym:           ownsUsym,
 	}, nil
 }
 
@@ -85,6 +121,15 @@ func newSingleRingBufferContext(
 	b bpf.BPF,
 	ctx context.Context,
 	bufferSize int,
+) (*ringBufferContext, error) {
+	return newSingleRingBufferContextWithUsym(b, ctx, bufferSize, nil)
+}
+
+func newSingleRingBufferContextWithUsym(
+	b bpf.BPF,
+	ctx context.Context,
+	bufferSize int,
+	sharedUsym *symbol.UsymResolver,
 ) (*ringBufferContext, error) {
 	stackMapID := b.MapIDByName("stack_map_a")
 	if stackMapID == 0 {
@@ -96,17 +141,25 @@ func newSingleRingBufferContext(
 		return nil, fmt.Errorf("create readerA: %w", err)
 	}
 
+	usym := sharedUsym
+	ownsUsym := false
+	if usym == nil {
+		usym = symbol.NewUsymResolver()
+		ownsUsym = true
+	}
+
 	return &ringBufferContext{
 		bpf:         b,
 		readerA:     reader,
 		stackMapAID: stackMapID,
-		usym:        symbol.NewUsymResolver(),
+		usym:        usym,
+		ownsUsym:    ownsUsym,
 	}, nil
 }
 
 // Close releases the ring buffer readers. Should be called when profiling ends.
 func (r *ringBufferContext) Close() {
-	if r.usym != nil {
+	if r.usym != nil && r.ownsUsym {
 		r.usym.Close()
 	}
 	if r.readerA != nil {

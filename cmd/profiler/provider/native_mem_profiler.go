@@ -28,9 +28,14 @@ import (
 	"github.com/ccfos/huatuo/internal/profiler/aggregator"
 	pcontext "github.com/ccfos/huatuo/internal/profiler/context"
 	"github.com/ccfos/huatuo/internal/profiler/registry"
+	"github.com/ccfos/huatuo/internal/symbol"
 	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
+
+	"github.com/cilium/ebpf"
 )
+
+const memPerfBufferSize = 4096 * 128
 
 //go:generate $BPF_COMPILE $BPF_INCLUDE -s $BPF_DIR/native_physical_usage.c -o $BPF_DIR/native_physical_usage.o
 //go:generate $BPF_COMPILE $BPF_INCLUDE -s $BPF_DIR/native_virtual_alloc.c -o $BPF_DIR/native_virtual_alloc.o
@@ -52,12 +57,19 @@ type physicalUsageAttachConfig struct {
 }
 
 type memNativeProfiler struct {
-	bpf     bpf.BPF
-	ringCtx *ringBufferContext
+	bpf             bpf.BPF
+	ringCtx         *ringBufferContext
+	sharedStackMaps map[string]*ebpf.Map
+	sharedUsym      *symbol.UsymResolver
 
 	internalMode profiling.Mode
 	probability  uint
 	pageSize     int64
+}
+
+func (p *memNativeProfiler) SetSharedNativeResources(stackMaps map[string]*ebpf.Map, usym *symbol.UsymResolver) {
+	p.sharedStackMaps = stackMaps
+	p.sharedUsym = usym
 }
 
 var hasKprobeFunction = bpf.HasKprobeFunction
@@ -69,6 +81,7 @@ func init() {
 		Implementation: profiling.ImplementationNative,
 		Description:    "Native memory profiler using eBPF (virtual_alloc, physical_alloc, physical_usage modes)",
 		Impl:           impl,
+		NewImpl:        func() registry.Profiler { return &memNativeProfiler{} },
 		NewAggregator:  impl.NewAggregator,
 	})
 }
@@ -136,13 +149,18 @@ func (p *memNativeProfiler) Start(pctx *pcontext.ProfilerContext) error {
 
 	dbg := bpf.NewDbg(pctx.LogBpfDebug)
 
-	b, err := bpf.LoadBPF(cfg.ObjectFile, dbg.WithBpfDbg(cfg.Constants))
+	var b bpf.BPF
+	if len(p.sharedStackMaps) > 0 {
+		b, err = bpf.LoadBPFWithMapReplacements(cfg.ObjectFile, dbg.WithBpfDbg(cfg.Constants), p.sharedStackMaps)
+	} else {
+		b, err = bpf.LoadBPF(cfg.ObjectFile, dbg.WithBpfDbg(cfg.Constants))
+	}
 	if err != nil {
 		return fmt.Errorf("failed to load bpf: %w", err)
 	}
 
 	needsFallback := p.internalMode == profiling.ModePhysicalUsage
-	ringCtx, err := newRingBufferContext(b, pctx.Ctx, 4096*257, needsFallback)
+	ringCtx, err := newRingBufferContextWithUsym(b, pctx.Ctx, memPerfBufferSize, needsFallback, p.sharedUsym)
 	if err != nil {
 		readerErr := fmt.Errorf("create native memory event readers: %w", err)
 		if closeErr := b.Close(); closeErr != nil {

@@ -156,4 +156,12 @@ var appFlags = []cli.Flag{
 		Name:  "tracer-id",
 		Usage: "Tracing task ID; generated automatically when empty",
 	},
+	&cli.StringSliceFlag{
+		Name:  "spec",
+		Usage: "Repeatable native profiling spec in <profileType>=<tracerID> format for multi-metric consolidation",
+	},
+	&cli.StringFlag{
+		Name:  "result-file",
+		Usage: "Path to write per-spec JSON results in multi-spec mode",
+	},
 }

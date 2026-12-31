@@ -16,6 +16,7 @@ package handlers
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	nodeapi "github.com/ccfos/huatuo/apis/v1/node"
@@ -68,6 +69,22 @@ func Start(opts *ServerOptions) (*server.Server, error) {
 	return s, nil
 }
 
+func healthzRoute(opts *ServerOptions) server.Route {
+	return server.Route{
+		Method: "GET",
+		Path:   "/healthz",
+		Handler: func(ctx *server.Context) error {
+			if opts != nil {
+				if caps := opts.ProfilingService.Capabilities(); len(caps) > 0 {
+					ctx.Header("X-Huatuo-Capabilities", strings.Join(caps, ","))
+				}
+			}
+			ctx.Status(200)
+			return nil
+		},
+	}
+}
+
 func newHTTPServer(opts *ServerOptions, nodeHandler *NodeAPIHandler) (*server.Server, error) {
 	cfg := &server.Config{
 		EnablePProf: true,
@@ -95,7 +112,7 @@ func newHTTPServer(opts *ServerOptions, nodeHandler *NodeAPIHandler) (*server.Se
 		cfg.AuthTokens = nil
 		s := server.NewServer(cfg)
 		s.MustRegisterRoutes("/tasks", hostTaskRoutes(opts))
-		s.MustRegisterRoutes("", []server.Route{{Method: "GET", Path: "/healthz", Handler: func(ctx *server.Context) error { ctx.Status(200); return nil }}})
+		s.MustRegisterRoutes("", []server.Route{healthzRoute(opts)})
 		return s, nil
 	}
 	s := server.NewServer(cfg)

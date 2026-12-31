@@ -16,6 +16,8 @@ package profiling
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -164,5 +166,123 @@ func TestBuildCommandOptionalFreq(t *testing.T) {
 	idx := slices.Index(command.Args, "--freq")
 	if idx == -1 || idx+1 >= len(command.Args) || command.Args[idx+1] != "19" {
 		t.Fatalf("command args = %v, want --freq 19", command.Args)
+	}
+}
+
+func TestBuildCommandMultiSpec(t *testing.T) {
+	config := testProfilingConfig(t)
+	request := &StartRequest{
+		RequestID: "rec-1",
+		Duration:  30 * time.Second,
+		Scope:     observation.ScopeHost,
+		HostPID:   42,
+		Freq:      49,
+		Spec: profilingdomain.Spec{
+			Language: profilingdomain.LanguageGo,
+		},
+		Specs: []MetricSpec{
+			{ProfileType: "cpu", TracerID: "rec-1-0"},
+			{ProfileType: "offcpu:blocked", TracerID: "rec-1-1"},
+			{ProfileType: "memory:physical_usage", TracerID: "rec-1-2"},
+		},
+	}
+
+	cmd, err := buildCommandWithResultFile(request, config, "/tmp/res-1.json")
+	if err != nil {
+		t.Fatalf("buildCommandWithResultFile() error = %v", err)
+	}
+	for _, forbidden := range []string{"--type", "--tracer-id", "--cpu-mode", "--memory-mode", "--offcpu-phase"} {
+		if slices.Contains(cmd.Args, forbidden) {
+			t.Fatalf("unexpected %s in multi-spec args: %v", forbidden, cmd.Args)
+		}
+	}
+	joined := strings.Join(cmd.Args, " ")
+	for _, want := range []string{
+		"--language go",
+		"--pid 42",
+		"--thread-group",
+		"--freq 49",
+		"--spec cpu=rec-1-0",
+		"--spec offcpu:blocked=rec-1-1",
+		"--spec memory:physical_usage=rec-1-2",
+		"--result-file /tmp/res-1.json",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("args = %q, want %q", joined, want)
+		}
+	}
+}
+
+func TestValidateMultiSpecRequest(t *testing.T) {
+	base := func() *StartRequest {
+		return &StartRequest{
+			RequestID: "rec-1",
+			Duration:  30 * time.Second,
+			Scope:     observation.ScopeHost,
+			HostPID:   42,
+			Spec:      profilingdomain.Spec{Language: profilingdomain.LanguageGo},
+			Specs: []MetricSpec{
+				{ProfileType: "cpu", TracerID: "rec-1-0"},
+				{ProfileType: "offcpu:blocked", TracerID: "rec-1-1"},
+			},
+		}
+	}
+
+	if err := validateRequest(base()); err != nil {
+		t.Fatalf("valid multi-spec rejected: %v", err)
+	}
+
+	// Freq allowed when cpu is present.
+	rFreq := base()
+	rFreq.Freq = 49
+	if err := validateRequest(rFreq); err != nil {
+		t.Fatalf("valid multi-spec with freq rejected: %v", err)
+	}
+
+	// Freq rejected when cpu is absent.
+	rNoCPUFreq := base()
+	rNoCPUFreq.Specs = []MetricSpec{
+		{ProfileType: "offcpu:blocked", TracerID: "rec-1-0"},
+		{ProfileType: "offcpu:runqueue", TracerID: "rec-1-1"},
+	}
+	rNoCPUFreq.Freq = 49
+	if err := validateRequest(rNoCPUFreq); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("expected ErrInvalidRequest for freq without cpu, got %v", err)
+	}
+
+	// Non-native language rejected.
+	rJava := base()
+	rJava.Spec.Language = profilingdomain.LanguageJava
+	if err := validateRequest(rJava); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("expected ErrInvalidRequest for java, got %v", err)
+	}
+
+	// Duplicate tracer ID rejected.
+	rDup := base()
+	rDup.Specs[1].TracerID = "rec-1-0"
+	if err := validateRequest(rDup); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("expected ErrInvalidRequest for duplicate tracer ID, got %v", err)
+	}
+}
+
+func TestProbeCapabilities(t *testing.T) {
+	dir := t.TempDir()
+	withSpec := filepath.Join(dir, "profiler-new")
+	if err := os.WriteFile(withSpec, []byte("#!/bin/sh\necho '   --spec value  multi-spec'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	withoutSpec := filepath.Join(dir, "profiler-old")
+	if err := os.WriteFile(withoutSpec, []byte("#!/bin/sh\necho '   --type value'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := ProbeCapabilities(withSpec); !slices.Equal(got, []string{"multi_native"}) {
+		t.Fatalf("ProbeCapabilities(new) = %v, want [multi_native]", got)
+	}
+	if got := ProbeCapabilities(withoutSpec); len(got) != 0 {
+		t.Fatalf("ProbeCapabilities(old) = %v, want empty", got)
+	}
+	if got := ProbeCapabilities(filepath.Join(dir, "missing")); len(got) != 0 {
+		t.Fatalf("ProbeCapabilities(missing) = %v, want empty", got)
 	}
 }

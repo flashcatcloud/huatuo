@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/ccfos/huatuo/internal/procfs"
@@ -622,4 +623,141 @@ func TestUsymStackStrsInvalidPid(t *testing.T) {
 	if len(byteFrames) != 1 || string(byteFrames[0]) != wantFrame {
 		t.Errorf("UsymStackBytes invalid pid: got %v, want [%s]", byteFrames, wantFrame)
 	}
+}
+
+func TestUsymResolverConcurrentResolveAndClose(t *testing.T) {
+	resolver, pid, wantSym, wantAddr := setupMainElfResolverFixture(t)
+	defer resolver.Close()
+
+	const workers = 8
+	const iters = 20
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := range workers {
+		go func(id int) {
+			defer wg.Done()
+			for j := range iters {
+				got := resolver.UsymStackStrsReversed(pid, []uint64{wantAddr}, 1)
+				if len(got) != 1 {
+					t.Errorf("worker %d iter %d: got %d frames, want 1", id, j, len(got))
+					return
+				}
+				if got[0] != wantSym && got[0] != "unknown elf-load-fail" && got[0] != "unknown elf-no-sym" {
+					t.Errorf("worker %d iter %d: unexpected frame %q", id, j, got[0])
+					return
+				}
+			}
+		}(i)
+	}
+
+	// Simulate another spec finishing and closing while other goroutines resolve.
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		resolver.Close()
+		resolver.Close() // idempotent
+	}()
+
+	wg.Wait()
+	<-closeDone
+}
+
+func TestUsymResolverConcurrentResolveSharedPID(t *testing.T) {
+	resolver, pid, wantSym, wantAddr := setupMainElfResolverFixture(t)
+	defer resolver.Close()
+
+	const workers = 8
+	const iters = 20
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for range iters {
+				got := resolver.UsymStackStrsReversed(pid, []uint64{wantAddr}, 1)
+				if len(got) != 1 || got[0] != wantSym {
+					t.Errorf("got %v, want [%q]", got, wantSym)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestUsymResolverConcurrentMultiPIDColdXfsMounts(t *testing.T) {
+	tmpRoot := setupTempProcRoot(t)
+
+	// Reset package-level XFS mount cache so concurrent PIDs race through cold initialization.
+	mountsMu.Lock()
+	originalMounts := mounts
+	originalInited := mountsInited
+	mounts = nil
+	mountsInited = false
+	mountsMu.Unlock()
+	t.Cleanup(func() {
+		mountsMu.Lock()
+		mounts = originalMounts
+		mountsInited = originalInited
+		mountsMu.Unlock()
+	})
+
+	mountData := filepath.Join(tmpRoot, "xfs-data")
+	mountLogs := filepath.Join(tmpRoot, "xfs-logs")
+	mustMkdirAll(t, mountData)
+	mustMkdirAll(t, mountLogs)
+
+	selfDir := filepath.Join(tmpRoot, "proc", "self")
+	mustMkdirAll(t, selfDir)
+	mountInfo := "35 23 8:0 / " + mountData + " rw,relatime - xfs /dev/sda1 rw,attr2\n" +
+		"36 35 8:1 / " + mountLogs + " rw,relatime - xfs /dev/sdb1 rw,attr2\n" +
+		"37 35 8:2 / / rw,relatime - xfs /dev/sda2 rw,attr2\n"
+	mustWriteFile(t, filepath.Join(selfDir, "mountinfo"), mountInfo)
+
+	pids := []uint32{2001, 2002, 2003, 2004}
+	var wantSym string
+	var wantAddr uint64
+	for i, pid := range pids {
+		setupHostProcessProcFS(t, tmpRoot, pid)
+		procDir := filepath.Join(tmpRoot, "proc", strconv.Itoa(int(pid)))
+		baseMount := mountData
+		if i%2 == 1 {
+			baseMount = mountLogs
+		}
+		rootTarget := filepath.Join(baseMount, "root-"+strconv.Itoa(int(pid)))
+		mustMkdirAll(t, filepath.Join(rootTarget, "usr", "bin"))
+		executablePath := filepath.Join(rootTarget, "usr", "bin", "huatuo-dev")
+		copyCurrentExecutable(t, executablePath)
+		mustSymlink(t, rootTarget, filepath.Join(procDir, "root"))
+		mustSymlink(t, "/usr/bin/huatuo-dev", filepath.Join(procDir, "exe"))
+		if i == 0 {
+			wantSym, wantAddr = firstFunctionSymbol(t, executablePath)
+		}
+	}
+
+	resolver := NewUsymResolver()
+	defer resolver.Close()
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, pid := range pids {
+		for range 2 {
+			wg.Add(1)
+			go func(targetPID uint32) {
+				defer wg.Done()
+				<-start
+				for iter := range 10 {
+					got := resolver.UsymStackStrsReversed(targetPID, []uint64{wantAddr}, 1)
+					if len(got) != 1 || got[0] != wantSym {
+						t.Errorf("pid %d iter %d: got %v, want [%q]", targetPID, iter, got, wantSym)
+						return
+					}
+				}
+			}(pid)
+		}
+	}
+	close(start)
+	wg.Wait()
 }
