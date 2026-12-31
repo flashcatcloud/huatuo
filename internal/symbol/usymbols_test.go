@@ -634,10 +634,10 @@ func TestUsymResolverConcurrentResolveAndClose(t *testing.T) {
 
 	var wg sync.WaitGroup
 	wg.Add(workers)
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		go func(id int) {
 			defer wg.Done()
-			for j := 0; j < iters; j++ {
+			for j := range iters {
 				got := resolver.UsymStackStrsReversed(pid, []uint64{wantAddr}, 1)
 				if len(got) != 1 {
 					t.Errorf("worker %d iter %d: got %d frames, want 1", id, j, len(got))
@@ -672,10 +672,10 @@ func TestUsymResolverConcurrentResolveSharedPID(t *testing.T) {
 
 	var wg sync.WaitGroup
 	wg.Add(workers)
-	for i := 0; i < workers; i++ {
+	for range workers {
 		go func() {
 			defer wg.Done()
-			for j := 0; j < iters; j++ {
+			for range iters {
 				got := resolver.UsymStackStrsReversed(pid, []uint64{wantAddr}, 1)
 				if len(got) != 1 || got[0] != wantSym {
 					t.Errorf("got %v, want [%q]", got, wantSym)
@@ -743,12 +743,12 @@ func TestUsymResolverConcurrentMultiPIDColdXfsMounts(t *testing.T) {
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for _, pid := range pids {
-		for w := 0; w < 2; w++ {
+		for range 2 {
 			wg.Add(1)
 			go func(targetPID uint32) {
 				defer wg.Done()
 				<-start
-				for iter := 0; iter < 10; iter++ {
+				for iter := range 10 {
 					got := resolver.UsymStackStrsReversed(targetPID, []uint64{wantAddr}, 1)
 					if len(got) != 1 || got[0] != wantSym {
 						t.Errorf("pid %d iter %d: got %v, want [%q]", targetPID, iter, got, wantSym)

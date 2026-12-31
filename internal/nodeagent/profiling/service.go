@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -142,9 +143,7 @@ func (s *Service) Capabilities() []string {
 	if s == nil || len(s.capabilities) == 0 {
 		return nil
 	}
-	out := make([]string, len(s.capabilities))
-	copy(out, s.capabilities)
-	return out
+	return slices.Clone(s.capabilities)
 }
 
 // MetricResults returns the per-spec results recorded for a multi-spec operation.
@@ -158,17 +157,14 @@ func (s *Service) MetricResults(requestID string) []MetricResult {
 	if len(res) == 0 {
 		return nil
 	}
-	out := make([]MetricResult, len(res))
-	copy(out, res)
-	return out
+	return slices.Clone(res)
 }
 
 func (s *Service) recordMetricResults(requestID string, results []MetricResult) {
 	if s == nil || requestID == "" || len(results) == 0 {
 		return
 	}
-	copied := make([]MetricResult, len(results))
-	copy(copied, results)
+	copied := slices.Clone(results)
 
 	s.resultsMu.Lock()
 	defer s.resultsMu.Unlock()
@@ -245,7 +241,7 @@ func (s *Service) Start(
 		return nil, false, fmt.Errorf("%w: build profiler process: %w", ErrInvalidRequest, err)
 	}
 
-	var execImpl operation.Executor
+	var execImpl *executor
 	if len(request.Specs) > 0 {
 		execImpl = newMultiExecutor(
 			process,
@@ -266,8 +262,9 @@ func (s *Service) Start(
 			request.RequestID,
 		)
 	}
-
-	s.clearMetricResults(request.RequestID)
+	execImpl.onStart = func() {
+		s.clearMetricResults(request.RequestID)
+	}
 
 	return s.manager.Start(operation.StartRequest{
 		RequestID:        request.RequestID,

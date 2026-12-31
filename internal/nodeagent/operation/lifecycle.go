@@ -75,24 +75,37 @@ func (m *Manager) runOperation(managed *managedOperation) {
 		action = m.prepareStopLocked(managed)
 	}
 	m.mu.Unlock()
-	var execTimer *time.Timer
+	var (
+		timerStop chan struct{}
+		timerDone chan struct{}
+	)
 	if managed.executionTimeout > 0 && action == nil {
-		execTimer = time.AfterFunc(managed.executionTimeout, func() {
-			m.timeoutOperation(managed)
-		})
+		timer := time.NewTimer(managed.executionTimeout)
+		timerStop = make(chan struct{})
+		timerDone = make(chan struct{})
+		go func() {
+			defer close(timerDone)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				m.timeoutOperation(managed)
+			case <-timerStop:
+			}
+		}()
 	}
 	m.startStop(action)
 
 	waitErr := runtime.executor.Wait()
 	m.mu.Lock()
 	managed.isFinalizing = true
-	if execTimer != nil {
-		execTimer.Stop()
-	}
 	stopRequested = managed.state.Status == StatusStopping
 	timedOut := managed.isTimedOut
 	stopStarted := runtime.isStopStarted
 	m.mu.Unlock()
+	if timerStop != nil {
+		close(timerStop)
+		<-timerDone
+	}
 
 	var stopErr error
 	if stopStarted {
@@ -175,18 +188,11 @@ func (m *Manager) timeoutOperation(managed *managedOperation) {
 
 func classifyExecution(stopRequested, timedOut bool, waitErr, stopErr error) (*lifecycleFailure, Outcome) {
 	if timedOut {
-		err := context.DeadlineExceeded
-		if waitErr != nil {
-			err = errors.Join(err, waitErr)
-		}
-		if stopErr != nil {
-			err = errors.Join(err, stopErr)
-		}
 		return &lifecycleFailure{
 			reason:  FailureReasonExecutionFailed,
 			message: messageExecutionTimeout,
 			phase:   "execution",
-			err:     err,
+			err:     errors.Join(context.DeadlineExceeded, waitErr, stopErr),
 		}, OutcomeFailed
 	}
 	if stopRequested {

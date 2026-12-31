@@ -16,6 +16,7 @@ package provider
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -45,10 +47,13 @@ import (
 )
 
 type pythonCPUProfiler struct {
-	duration int
-	freq     int
-	toolPath string
-	pids     []int
+	duration        int
+	freq            int
+	effectiveFreq   atomic.Int64
+	toolPath        string
+	pids            []int
+	wallClockSlack  time.Duration
+	stopGracePeriod time.Duration
 }
 
 func init() {
@@ -66,16 +71,18 @@ func init() {
 func (*pythonCPUProfiler) ManagesDuration() {}
 
 func (p *pythonCPUProfiler) NewAggregator(pctx *pcontext.ProfilerContext) (aggregator.Aggregator, error) {
-	return newPythonCPUAggregator(pctx)
+	aggr, err := newPythonCPUAggregator(pctx)
+	if err != nil {
+		return nil, err
+	}
+	aggr.sampleRateFn = p.effectiveFreq.Load
+	return aggr, nil
 }
 
 const (
-	minAdaptivePythonFreq = 19
-)
-
-var (
-	pySpyWallClockSlack  = 3 * time.Second
-	pySpyStopGracePeriod = 10 * time.Second
+	minAdaptivePythonFreq       = 19
+	defaultPySpyWallClockSlack  = 3 * time.Second
+	defaultPySpyStopGracePeriod = 10 * time.Second
 )
 
 func effectivePythonFreq(baseFreq int, explicit bool, targetProcs int, availCores float64) int {
@@ -135,8 +142,8 @@ func availableCPUCoresFrom(procPaths *cgroups.ProcessPaths, cgroupRoot string, f
 		}
 	}
 	if best > 0 {
-		if fallback > 0 && best > fallback {
-			return fallback
+		if fallback > 0 {
+			return min(best, fallback)
 		}
 		return best
 	}
@@ -176,24 +183,24 @@ func parseCgroupV2CPUMax(raw string) (float64, bool) {
 	if len(fields) != 2 || fields[0] == "max" {
 		return 0, false
 	}
-	quota, err1 := strconv.ParseFloat(fields[0], 64)
-	period, err2 := strconv.ParseFloat(fields[1], 64)
+	quota, err1 := strconv.ParseInt(fields[0], 10, 64)
+	period, err2 := strconv.ParseInt(fields[1], 10, 64)
 	if err1 != nil || err2 != nil || quota <= 0 || period <= 0 {
 		return 0, false
 	}
-	return quota / period, true
+	return float64(quota) / float64(period), true
 }
 
 func parseCgroupV1CPUQuota(quotaRaw, periodRaw string) (float64, bool) {
 	if quotaRaw == "" || periodRaw == "" {
 		return 0, false
 	}
-	quota, err1 := strconv.ParseFloat(quotaRaw, 64)
-	period, err2 := strconv.ParseFloat(periodRaw, 64)
+	quota, err1 := strconv.ParseInt(quotaRaw, 10, 64)
+	period, err2 := strconv.ParseInt(periodRaw, 10, 64)
 	if err1 != nil || err2 != nil || quota <= 0 || period <= 0 {
 		return 0, false
 	}
-	return quota / period, true
+	return float64(quota) / float64(period), true
 }
 
 func (p *pythonCPUProfiler) Start(pctx *pcontext.ProfilerContext) error {
@@ -234,16 +241,16 @@ func (p *pythonCPUProfiler) Start(pctx *pcontext.ProfilerContext) error {
 	effectiveFreq := effectivePythonFreq(pctx.Freq, pctx.FreqExplicit, totalProcs, availCores)
 	if effectiveFreq != pctx.Freq {
 		log.Infof("python cpu profiler: scaled default freq from %dHz to %dHz for %d target processes (availCores=%.2f)", pctx.Freq, effectiveFreq, totalProcs, availCores)
-		pctx.Freq = effectiveFreq
 	}
 	p.freq = effectiveFreq
+	p.effectiveFreq.Store(int64(effectiveFreq))
 	p.pids = pids
 
 	return nil
 }
 
 func (p *pythonCPUProfiler) ReadDataLoop(ctx context.Context, enqueue func(any)) error {
-	cmdResults := runPySpy(ctx, p.pids, p.duration, p.freq, p.toolPath)
+	cmdResults := runPySpy(ctx, p.pids, p.duration, p.freq, p.toolPath, p.wallClockSlack, p.stopGracePeriod)
 
 	var errorMessages []string
 
@@ -319,7 +326,11 @@ func runPySpy(
 	dur int,
 	freq int,
 	pyspyPath string,
+	wallClockSlack time.Duration,
+	stopGracePeriod time.Duration,
 ) []*profilerexec.Result {
+	wallClockSlack = cmp.Or(wallClockSlack, defaultPySpyWallClockSlack)
+	stopGracePeriod = cmp.Or(stopGracePeriod, defaultPySpyStopGracePeriod)
 	pyspyBin := filepath.Join(pyspyPath, "py-spy")
 	durStr := strconv.Itoa(dur)
 	freqStr := strconv.Itoa(freq)
@@ -335,14 +346,14 @@ func runPySpy(
 			runCtx := ctx
 			var cancel context.CancelFunc
 			if dur > 0 {
-				runCtx, cancel = context.WithTimeout(ctx, time.Duration(dur)*time.Second+pySpyWallClockSlack)
+				runCtx, cancel = context.WithTimeout(ctx, time.Duration(dur)*time.Second+wallClockSlack)
 				defer cancel()
 			}
 			result := &profilerexec.Result{PID: pid, Command: pyspyBin}
 			output, err := executil.Run(runCtx, executil.Spec{
 				Path:            pyspyBin,
 				StopSignal:      syscall.SIGINT,
-				StopGracePeriod: pySpyStopGracePeriod,
+				StopGracePeriod: stopGracePeriod,
 				MaxStdoutBytes:  4096,
 				MaxStderrBytes:  4096,
 			},

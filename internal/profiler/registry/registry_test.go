@@ -254,7 +254,7 @@ func TestProfileUsesNewImplPerCall(t *testing.T) {
 		return p
 	}
 
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		ctx, cancel := context.WithCancel(t.Context())
 		pctx := &pcontext.ProfilerContext{Ctx: ctx, Cancel: cancel, OutputFormat: output.FormatRemote}
 		if err := Profile(pctx, meta); err != nil {

@@ -270,7 +270,7 @@ func TestExecuteMultiUnitsPartialFailureAndCleanupOrder(t *testing.T) {
 		},
 	}
 
-	err := executeMultiUnits(ctx, cancel, 0, 2, units, resultFile, func() {
+	err := executeMultiUnits(ctx, cancel, 0, 2, units, nil, resultFile, func() {
 		record("close-shared")
 	})
 	require.NoError(t, err)
@@ -310,7 +310,7 @@ func TestExecuteMultiUnitsAllFailedReturnsError(t *testing.T) {
 		},
 	}
 
-	err := executeMultiUnits(ctx, cancel, 0, 1, units, resultFile, nil)
+	err := executeMultiUnits(ctx, cancel, 0, 1, units, nil, resultFile, nil)
 	require.Error(t, err)
 
 	raw, readErr := os.ReadFile(resultFile)
@@ -373,7 +373,7 @@ func TestExecuteMultiUnitsContextCancelMarksFailedAndSkipsEnd(t *testing.T) {
 		cancel()
 	}()
 
-	runErr := executeMultiUnits(ctx, cancel, 30, 1, units, resultFile, nil)
+	runErr := executeMultiUnits(ctx, cancel, 30, 1, units, nil, resultFile, nil)
 	require.ErrorIs(t, runErr, context.Canceled)
 
 	raw, readErr := os.ReadFile(resultFile)
@@ -462,7 +462,7 @@ func TestExecuteMultiUnitsStartsReadLoopBeforeNextUnitStarts(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, executeMultiUnits(ctx, cancel, 0, 2, units, resultFile, nil))
+	require.NoError(t, executeMultiUnits(ctx, cancel, 0, 2, units, nil, resultFile, nil))
 
 	raw, readErr := os.ReadFile(resultFile)
 	require.NoError(t, readErr)

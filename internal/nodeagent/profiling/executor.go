@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -38,6 +39,7 @@ type executor struct {
 	requestID  string
 	specs      []MetricSpec
 	resultFile string
+	onStart    func()
 	onResults  func([]MetricResult)
 }
 
@@ -64,20 +66,21 @@ func newMultiExecutor(
 	resultFile string,
 	onResults func([]MetricResult),
 ) *executor {
-	copied := make([]MetricSpec, len(specs))
-	copy(copied, specs)
 	return &executor{
 		process:    process,
 		stream:     stream,
 		publisher:  publisher,
 		requestID:  requestID,
-		specs:      copied,
+		specs:      slices.Clone(specs),
 		resultFile: resultFile,
 		onResults:  onResults,
 	}
 }
 
 func (e *executor) Start(ctx context.Context) error {
+	if e.onStart != nil {
+		e.onStart()
+	}
 	if len(e.specs) > 0 {
 		return e.startMulti(ctx)
 	}
@@ -228,7 +231,10 @@ func (e *executor) finalizeMulti(ctx context.Context, mode operation.FinalizeMod
 
 	case operation.FinalizePublish:
 		results := make([]MetricResult, len(e.specs))
-		var pending []int
+		var (
+			pending    []int
+			failedErrs []error
+		)
 		for i, spec := range e.specs {
 			if fr, ok := fileResults[spec.TracerID]; ok && fr.Status == "failed" {
 				e.stream.CancelSession(types.ProfilingToolName, spec.TracerID)
@@ -238,6 +244,7 @@ func (e *executor) finalizeMulti(ctx context.Context, mode operation.FinalizeMod
 					Status:      "failed",
 					Error:       fr.Error,
 				}
+				failedErrs = append(failedErrs, fmt.Errorf("%s (%s): %s", spec.ProfileType, spec.TracerID, fr.Error))
 				continue
 			}
 			pending = append(pending, i)
@@ -258,10 +265,7 @@ func (e *executor) finalizeMulti(ctx context.Context, mode operation.FinalizeMod
 		}
 		wg.Wait()
 
-		var (
-			ready      []int
-			failedErrs []error
-		)
+		var ready []int
 		for _, idx := range pending {
 			spec := e.specs[idx]
 			if awaitErrs[idx] != nil {
@@ -312,12 +316,6 @@ func (e *executor) finalizeMulti(ctx context.Context, mode operation.FinalizeMod
 			succeededCount++
 		}
 
-		for i, r := range results {
-			if r.Status == "failed" && !containsIdx(pending, i) {
-				failedErrs = append(failedErrs, fmt.Errorf("%s (%s): %s", r.ProfileType, r.TracerID, r.Error))
-			}
-		}
-
 		if e.onResults != nil {
 			e.onResults(results)
 		}
@@ -335,15 +333,6 @@ func (e *executor) finalizeMulti(ctx context.Context, mode operation.FinalizeMod
 		}
 		return fmt.Errorf("finalize profiler: unsupported mode %d", mode)
 	}
-}
-
-func containsIdx(slice []int, target int) bool {
-	for _, v := range slice {
-		if v == target {
-			return true
-		}
-	}
-	return false
 }
 
 func (e *executor) withOutput(action string, err error) error {

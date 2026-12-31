@@ -74,31 +74,6 @@ type multiRunUnit struct {
 	specs    []multiRunSpec
 }
 
-func isNativeLanguage(lang profiling.Language) bool {
-	return lang == profiling.LanguageGo || lang == profiling.LanguageC || lang == profiling.LanguageCPP
-}
-
-func parseNativeProfileType(profileType string) (profiling.Type, profiling.Mode, profiling.OffCPUPhase, error) {
-	switch profileType {
-	case "cpu":
-		return profiling.TypeCPU, profiling.ModeOnCPU, "", nil
-	case "offcpu:blocked":
-		return profiling.TypeCPU, profiling.ModeOffCPU, profiling.OffCPUPhaseBlocked, nil
-	case "offcpu:runqueue":
-		return profiling.TypeCPU, profiling.ModeOffCPU, profiling.OffCPUPhaseRunqueue, nil
-	case "offcpu:all":
-		return profiling.TypeCPU, profiling.ModeOffCPU, profiling.OffCPUPhaseAll, nil
-	case "memory:physical_alloc":
-		return profiling.TypeMemory, profiling.ModePhysicalAlloc, "", nil
-	case "memory:physical_usage":
-		return profiling.TypeMemory, profiling.ModePhysicalUsage, "", nil
-	case "memory:virtual_alloc":
-		return profiling.TypeMemory, profiling.ModeVirtualAlloc, "", nil
-	default:
-		return "", "", "", fmt.Errorf("unsupported native profile type %q", profileType)
-	}
-}
-
 func parseMultiSpecs(rawSpecs []string) ([]multiSpec, error) {
 	if len(rawSpecs) == 0 {
 		return nil, errors.New("at least one --spec is required")
@@ -112,7 +87,7 @@ func parseMultiSpecs(rawSpecs []string) ([]multiSpec, error) {
 		if !ok || profileType == "" || tracerID == "" {
 			return nil, fmt.Errorf("invalid --spec %q: expected <profileType>=<tracerID>", raw)
 		}
-		typ, mode, phase, err := parseNativeProfileType(profileType)
+		typ, mode, phase, err := profiling.ParseNativeProfileType(profileType)
 		if err != nil {
 			return nil, err
 		}
@@ -148,7 +123,7 @@ func validateMultiSpecCLI(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	if !isNativeLanguage(lang) {
+	if !profiling.IsNativeLanguage(lang) {
 		return fmt.Errorf("--spec multi-metric profiling is supported only for native languages (go, c, c++), got %q", lang)
 	}
 	specs, err := parseMultiSpecs(ctx.StringSlice("spec"))
@@ -183,8 +158,8 @@ func validateMultiSpecCLI(ctx *cli.Context) error {
 		if !hasOnCPU {
 			return errors.New("--freq requires an on-CPU (cpu) spec")
 		}
-		if ctx.Int("freq") < 1 {
-			return errors.New("frequency must be at least 1 sample per second")
+		if !profiling.IsValidSampleFreq(ctx.Int("freq")) {
+			return fmt.Errorf("frequency must be between %d and %d samples per second", profiling.MinSampleFreq, profiling.MaxSampleFreq)
 		}
 	}
 	if ctx.Bool("require-hardware-pmu") && !hasOnCPU {
@@ -326,90 +301,8 @@ func runMultiNativeAction(cliCtx *cli.Context, signalLog *bytes.Buffer) error {
 	// Group 2+ off-CPU specs onto a single native_offcpu_profiler.o load.
 	mergedOffCPU := len(offCPUIndices) >= 2
 	if mergedOffCPU {
-		var offCPUSpecs []multiRunSpec
-		var offCPUCtxs []*pcontext.ProfilerContext
-		for _, idx := range offCPUIndices {
-			rs, buildErr := buildRunSpec(idx, specs[idx])
-			if buildErr != nil {
-				preFailed[idx] = multiSpecResult{
-					ProfileType: specs[idx].ProfileType,
-					TracerID:    specs[idx].TracerID,
-					Status:      "failed",
-					Error:       buildErr.Error(),
-				}
-				continue
-			}
-			offCPUSpecs = append(offCPUSpecs, rs)
-			offCPUCtxs = append(offCPUCtxs, rs.pctx)
-		}
-		if len(offCPUSpecs) > 0 {
-			if err := provider.ValidateMergedOffCPUContexts(offCPUCtxs); err != nil {
-				for _, rs := range offCPUSpecs {
-					if rs.tsClient != nil {
-						_ = rs.tsClient.Close()
-					}
-					preFailed[rs.index] = multiSpecResult{
-						ProfileType: rs.spec.ProfileType,
-						TracerID:    rs.spec.TracerID,
-						Status:      "failed",
-						Error:       err.Error(),
-					}
-				}
-			} else {
-				meta, err := registry.Get(profiling.ImplementationNative, profiling.TypeCPU)
-				if err != nil {
-					for _, rs := range offCPUSpecs {
-						if rs.tsClient != nil {
-							_ = rs.tsClient.Close()
-						}
-						preFailed[rs.index] = multiSpecResult{
-							ProfileType: rs.spec.ProfileType,
-							TracerID:    rs.spec.TracerID,
-							Status:      "failed",
-							Error:       err.Error(),
-						}
-					}
-				} else {
-					prof := meta.NewProfiler()
-					provider.ConfigureSharedNativeResources(prof, sharedStackMaps, sharedUsym)
-					if len(offCPUSpecs) >= 2 {
-						routes := make([]provider.OffCPURoute, len(offCPUSpecs))
-						for i, rs := range offCPUSpecs {
-							routes[i] = provider.OffCPURoute{
-								Phase:   rs.spec.OffCPUPhase,
-								Enqueue: rs.pipe.Enqueue,
-							}
-						}
-						if err := provider.ConfigureMergedOffCPU(prof, routes); err != nil {
-							for _, rs := range offCPUSpecs {
-								if rs.tsClient != nil {
-									_ = rs.tsClient.Close()
-								}
-								preFailed[rs.index] = multiSpecResult{
-									ProfileType: rs.spec.ProfileType,
-									TracerID:    rs.spec.TracerID,
-									Status:      "failed",
-									Error:       err.Error(),
-								}
-							}
-						} else {
-							startCtx := *offCPUSpecs[0].pctx
-							startCtx.OffCPUPhase = profiling.OffCPUPhaseAll
-							units = append(units, &multiRunUnit{
-								profiler: prof,
-								startCtx: &startCtx,
-								specs:    offCPUSpecs,
-							})
-						}
-					} else {
-						units = append(units, &multiRunUnit{
-							profiler: prof,
-							startCtx: offCPUSpecs[0].pctx,
-							specs:    offCPUSpecs,
-						})
-					}
-				}
-			}
+		if unit := buildMergedOffCPUUnit(specs, offCPUIndices, buildRunSpec, sharedStackMaps, sharedUsym, preFailed); unit != nil {
+			units = append(units, unit)
 		}
 	}
 
@@ -429,15 +322,7 @@ func runMultiNativeAction(cliCtx *cli.Context, signalLog *bytes.Buffer) error {
 		}
 		meta, err := registry.Get(profiling.ImplementationNative, s.Type)
 		if err != nil {
-			if rs.tsClient != nil {
-				_ = rs.tsClient.Close()
-			}
-			preFailed[i] = multiSpecResult{
-				ProfileType: s.ProfileType,
-				TracerID:    s.TracerID,
-				Status:      "failed",
-				Error:       err.Error(),
-			}
+			failRunSpecs(preFailed, []multiRunSpec{rs}, err)
 			continue
 		}
 		prof := meta.NewProfiler()
@@ -449,7 +334,7 @@ func runMultiNativeAction(cliCtx *cli.Context, signalLog *bytes.Buffer) error {
 		})
 	}
 
-	return executeMultiUnitsWithPreFailed(
+	return executeMultiUnits(
 		basePctx.Ctx,
 		basePctx.Cancel,
 		basePctx.Duration,
@@ -461,19 +346,86 @@ func runMultiNativeAction(cliCtx *cli.Context, signalLog *bytes.Buffer) error {
 	)
 }
 
-func executeMultiUnits(
-	ctx context.Context,
-	cancel context.CancelFunc,
-	durationSec int,
-	totalSpecs int,
-	units []*multiRunUnit,
-	resultFile string,
-	closeShared func(),
-) error {
-	return executeMultiUnitsWithPreFailed(ctx, cancel, durationSec, totalSpecs, units, nil, resultFile, closeShared)
+func failRunSpecs(preFailed map[int]multiSpecResult, specs []multiRunSpec, err error) {
+	for _, rs := range specs {
+		if rs.tsClient != nil {
+			_ = rs.tsClient.Close()
+		}
+		preFailed[rs.index] = multiSpecResult{
+			ProfileType: rs.spec.ProfileType,
+			TracerID:    rs.spec.TracerID,
+			Status:      "failed",
+			Error:       err.Error(),
+		}
+	}
 }
 
-func executeMultiUnitsWithPreFailed(
+func buildMergedOffCPUUnit(
+	specs []multiSpec,
+	offCPUIndices []int,
+	buildRunSpec func(int, multiSpec) (multiRunSpec, error),
+	sharedStackMaps map[string]*ebpf.Map,
+	sharedUsym *symbol.UsymResolver,
+	preFailed map[int]multiSpecResult,
+) *multiRunUnit {
+	var offCPUSpecs []multiRunSpec
+	var offCPUCtxs []*pcontext.ProfilerContext
+	for _, idx := range offCPUIndices {
+		rs, err := buildRunSpec(idx, specs[idx])
+		if err != nil {
+			preFailed[idx] = multiSpecResult{
+				ProfileType: specs[idx].ProfileType,
+				TracerID:    specs[idx].TracerID,
+				Status:      "failed",
+				Error:       err.Error(),
+			}
+			continue
+		}
+		offCPUSpecs = append(offCPUSpecs, rs)
+		offCPUCtxs = append(offCPUCtxs, rs.pctx)
+	}
+	if len(offCPUSpecs) == 0 {
+		return nil
+	}
+	if err := provider.ValidateMergedOffCPUContexts(offCPUCtxs); err != nil {
+		failRunSpecs(preFailed, offCPUSpecs, err)
+		return nil
+	}
+	meta, err := registry.Get(profiling.ImplementationNative, profiling.TypeCPU)
+	if err != nil {
+		failRunSpecs(preFailed, offCPUSpecs, err)
+		return nil
+	}
+	prof := meta.NewProfiler()
+	provider.ConfigureSharedNativeResources(prof, sharedStackMaps, sharedUsym)
+	if len(offCPUSpecs) == 1 {
+		return &multiRunUnit{
+			profiler: prof,
+			startCtx: offCPUSpecs[0].pctx,
+			specs:    offCPUSpecs,
+		}
+	}
+	routes := make([]provider.OffCPURoute, len(offCPUSpecs))
+	for i, rs := range offCPUSpecs {
+		routes[i] = provider.OffCPURoute{
+			Phase:   rs.spec.OffCPUPhase,
+			Enqueue: rs.pipe.Enqueue,
+		}
+	}
+	if err := provider.ConfigureMergedOffCPU(prof, routes); err != nil {
+		failRunSpecs(preFailed, offCPUSpecs, err)
+		return nil
+	}
+	startCtx := *offCPUSpecs[0].pctx
+	startCtx.OffCPUPhase = profiling.OffCPUPhaseAll
+	return &multiRunUnit{
+		profiler: prof,
+		startCtx: &startCtx,
+		specs:    offCPUSpecs,
+	}
+}
+
+func executeMultiUnits(
 	ctx context.Context,
 	cancel context.CancelFunc,
 	durationSec int,

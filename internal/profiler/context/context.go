@@ -71,69 +71,28 @@ type ProfilerContext struct {
 }
 
 func NewProfilerContext(cliCtx *cli.Context, logBuf *bytes.Buffer) (*ProfilerContext, error) {
-	ctx, cancel := context.WithCancel(cliCtx.Context)
-
-	sigCh, err := psignal.SetupSignals()
+	profilerContext, err := NewMultiBaseProfilerContext(cliCtx, logBuf)
 	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("failed to setup signals: %w", err)
-	}
-	var cancelOnce sync.Once
-	listenerDone := make(chan struct{})
-	cancelProfiler := func() {
-		cancelOnce.Do(func() {
-			psignal.StopSignals(sigCh)
-			cancel()
-			<-listenerDone
-		})
+		return nil, err
 	}
 	succeeded := false
-	var tsClient *toolstream.Client
 	defer func() {
 		if succeeded {
 			return
 		}
-		cancelProfiler()
-		if tsClient != nil {
-			_ = tsClient.Close()
+		profilerContext.Cancel()
+		if profilerContext.ToolstreamClient != nil {
+			_ = profilerContext.ToolstreamClient.Close()
 		}
 	}()
 
-	go func() {
-		defer close(listenerDone)
-		sig, err := psignal.ListenSignalAndCancel(ctx, sigCh, cancel)
-		if err != nil {
-			fmt.Fprintf(logBuf, "[signal] error: %v\n", err)
-		}
-		if sig != nil {
-			fmt.Fprintf(logBuf, "[signal] caught signal: %s, canceling context\n", sig)
-		}
-	}()
-
-	outputFormat := output.OutputFormat(cliCtx.String("output-format"))
-
-	tsClient, err = initToolstreamClient(cliCtx, outputFormat)
+	tsClient, err := initToolstreamClient(cliCtx, profilerContext.OutputFormat)
 	if err != nil {
 		return nil, err
 	}
+	profilerContext.ToolstreamClient = tsClient
 
-	var cpuIDs []int
-	if cpuidStr := cliCtx.String("cpuid"); cpuidStr != "" {
-		cpuIDs, err = parseCPUIDList(cpuidStr)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	pids, err := ParsePIDs(cliCtx.String("pid"))
-	if err != nil {
-		return nil, err
-	}
 	typ, err := profiling.ParseType(cliCtx.String("type"))
-	if err != nil {
-		return nil, err
-	}
-	language, err := profiling.ParseLanguage(cliCtx.String("language"))
 	if err != nil {
 		return nil, err
 	}
@@ -155,40 +114,11 @@ func NewProfilerContext(cliCtx *cli.Context, logBuf *bytes.Buffer) (*ProfilerCon
 	if err != nil {
 		return nil, err
 	}
-	profilerContext := &ProfilerContext{
-		Ctx:    ctx,
-		Cancel: cancelProfiler,
-		Cli:    cliCtx,
 
-		PIDs:                 pids,
-		Freq:                 cliCtx.Int("freq"),
-		FreqExplicit:         cliCtx.IsSet("freq"),
-		Duration:             cliCtx.Int("duration"),
-		MaxProfilerProcesses: cliCtx.Int("max-concurrent-procs"),
-		AggrInterval:         cliCtx.Int("aggr-interval"),
-		CPUIDs:               cpuIDs,
-		RequireHardwarePMU:   cliCtx.Bool("require-hardware-pmu"),
-
-		ServerAddress:             cliCtx.String("huatuo-api-address"),
-		Type:                      typ,
-		Language:                  language,
-		ContainerID:               cliCtx.String("container-id"),
-		ExecPath:                  cliCtx.String("binary-match-path"),
-		ThreadGroup:               cliCtx.Bool("thread-group"),
-		ToolDir:                   cliCtx.String("tool-path"),
-		LogBpfDebug:               cliCtx.Bool("log-bpf-debug"),
-		OutputPath:                cliCtx.String("output-path"),
-		OutputFormat:              outputFormat,
-		Mode:                      mode,
-		OffCPUPhase:               offCPUPhase,
-		OffCPUMinDurationUS:       cliCtx.Uint64("offcpu-min-duration-us"),
-		OffCPUStatsEnabled:        cliCtx.Bool("offcpu-stats"),
-		PhysicalMemoryProbability: cliCtx.Uint("physical-memory-probability"),
-
-		TracerID: cliCtx.String("tracer-id"),
-
-		ToolstreamClient: tsClient,
-	}
+	profilerContext.Type = typ
+	profilerContext.Mode = mode
+	profilerContext.OffCPUPhase = offCPUPhase
+	profilerContext.TracerID = cliCtx.String("tracer-id")
 	succeeded = true
 	return profilerContext, nil
 }
@@ -220,7 +150,7 @@ func NewMultiBaseProfilerContext(cliCtx *cli.Context, logBuf *bytes.Buffer) (*Pr
 	sigCh, err := psignal.SetupSignals()
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("failed to setup signals: %w", err)
+		return nil, fmt.Errorf("setup signals: %w", err)
 	}
 	var cancelOnce sync.Once
 	listenerDone := make(chan struct{})

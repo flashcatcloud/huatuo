@@ -236,6 +236,9 @@ func validateStartRequest(request StartRequest) error {
 	if request.Executor == nil {
 		return fmt.Errorf("%w: executor is required", ErrInvalidRequest)
 	}
+	if request.ExecutionTimeout < 0 {
+		return fmt.Errorf("%w: execution timeout must not be negative", ErrInvalidRequest)
+	}
 	return nil
 }
 

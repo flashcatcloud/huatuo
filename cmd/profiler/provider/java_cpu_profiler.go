@@ -121,7 +121,7 @@ func javaAggregationInterval(pctx *pcontext.ProfilerContext) time.Duration {
 	return interval
 }
 
-const minJavaSamplingIntervalUs = 1000
+const minJavaSamplingIntervalUs = 1_000_000 / profiling.MaxSampleFreq
 
 // javaSamplingIntervalUs converts a requested frequency (1..1000 Hz) into a
 // microsecond sampling interval for async-profiler's -i flag, avoiding coarse

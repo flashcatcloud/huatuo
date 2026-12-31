@@ -18,7 +18,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"regexp"
 	"strings"
 
 	"github.com/ccfos/huatuo/internal/pod"
@@ -49,25 +48,6 @@ func validateConfig(config *Config) error {
 	default:
 		return nil
 	}
-}
-
-// IsSupportedNativeProfileType reports whether profileType is a supported
-// native eBPF metric for multi-spec consolidation.
-func IsSupportedNativeProfileType(profileType string) bool {
-	switch profileType {
-	case "cpu",
-		"offcpu:blocked", "offcpu:runqueue", "offcpu:all",
-		"memory:physical_alloc", "memory:physical_usage", "memory:virtual_alloc":
-		return true
-	default:
-		return false
-	}
-}
-
-func isNativeLanguage(lang profilingdomain.Language) bool {
-	return lang == profilingdomain.LanguageGo ||
-		lang == profilingdomain.LanguageC ||
-		lang == profilingdomain.LanguageCPP
 }
 
 func validateRequest(request *StartRequest) error {
@@ -101,8 +81,8 @@ func validateRequest(request *StartRequest) error {
 			return fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 		}
 	}
-	if request.Freq < 0 || request.Freq > 1000 {
-		return fmt.Errorf("%w: frequency must be between 1 and 1000", ErrInvalidRequest)
+	if request.Freq != 0 && !profilingdomain.IsValidSampleFreq(request.Freq) {
+		return fmt.Errorf("%w: frequency must be between %d and %d", ErrInvalidRequest, profilingdomain.MinSampleFreq, profilingdomain.MaxSampleFreq)
 	}
 	if request.Freq > 0 && (request.Spec.Type != profilingdomain.TypeCPU || request.Spec.Mode != profilingdomain.ModeOnCPU) {
 		return fmt.Errorf("%w: frequency is only supported for on-CPU profiling", ErrInvalidRequest)
@@ -110,30 +90,24 @@ func validateRequest(request *StartRequest) error {
 	return nil
 }
 
-var safeIdentifierPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`)
-
-func isSafeIdentifier(id string) bool {
-	return safeIdentifierPattern.MatchString(id) && !strings.Contains(id, "..")
-}
-
 func validateMultiSpecRequest(request *StartRequest) error {
-	if !isSafeIdentifier(request.RequestID) {
+	if !profilingdomain.IsSafeIdentifier(request.RequestID) {
 		return fmt.Errorf("%w: invalid request_id %q", ErrInvalidRequest, request.RequestID)
 	}
 	if len(request.Specs) < 2 || len(request.Specs) > 10 {
 		return fmt.Errorf("%w: multi-spec request must contain between 2 and 10 specs", ErrInvalidRequest)
 	}
-	if !isNativeLanguage(request.Spec.Language) {
+	if !profilingdomain.IsNativeLanguage(request.Spec.Language) {
 		return fmt.Errorf("%w: multi-spec profiling is supported only for native languages (go, c, c++)", ErrInvalidRequest)
 	}
 	seenTracers := make(map[string]struct{}, len(request.Specs))
 	seenTypes := make(map[string]struct{}, len(request.Specs))
 	var hasCPU, hasMemory bool
 	for _, spec := range request.Specs {
-		if !IsSupportedNativeProfileType(spec.ProfileType) {
+		if !profilingdomain.IsSupportedNativeProfileType(spec.ProfileType) {
 			return fmt.Errorf("%w: unsupported native profile type %q", ErrInvalidRequest, spec.ProfileType)
 		}
-		if !isSafeIdentifier(spec.TracerID) {
+		if !profilingdomain.IsSafeIdentifier(spec.TracerID) {
 			return fmt.Errorf("%w: invalid tracer_id %q", ErrInvalidRequest, spec.TracerID)
 		}
 		if _, dup := seenTracers[spec.TracerID]; dup {
@@ -147,7 +121,7 @@ func validateMultiSpecRequest(request *StartRequest) error {
 		if spec.ProfileType == "cpu" {
 			hasCPU = true
 		}
-		if len(spec.ProfileType) >= 7 && spec.ProfileType[:7] == "memory:" {
+		if strings.HasPrefix(spec.ProfileType, "memory:") {
 			hasMemory = true
 		}
 	}
@@ -163,8 +137,8 @@ func validateMultiSpecRequest(request *StartRequest) error {
 			return fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 		}
 	}
-	if request.Freq < 0 || request.Freq > 1000 {
-		return fmt.Errorf("%w: frequency must be between 1 and 1000", ErrInvalidRequest)
+	if request.Freq != 0 && !profilingdomain.IsValidSampleFreq(request.Freq) {
+		return fmt.Errorf("%w: frequency must be between %d and %d", ErrInvalidRequest, profilingdomain.MinSampleFreq, profilingdomain.MaxSampleFreq)
 	}
 	if request.Freq > 0 && !hasCPU {
 		return fmt.Errorf("%w: frequency is only supported when an on-CPU (cpu) spec is present", ErrInvalidRequest)

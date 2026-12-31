@@ -21,8 +21,8 @@ import (
 )
 
 func validateJavaFrequency(freq int) error {
-	if freq < 1 || freq > 1000 {
-		return fmt.Errorf("Java profiler frequency must be between 1 and 1000 samples per second")
+	if !profiling.IsValidSampleFreq(freq) {
+		return fmt.Errorf("Java profiler frequency must be between %d and %d samples per second", profiling.MinSampleFreq, profiling.MaxSampleFreq)
 	}
 	return nil
 }

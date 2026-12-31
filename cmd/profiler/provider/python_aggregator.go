@@ -36,7 +36,7 @@ type pythonAggregator struct {
 	formatter    output.Formatter
 	sampleOutput []profiler.SampleOutput
 	startedAt    time.Time
-	sampleRate   int64
+	sampleRateFn func() int64
 }
 
 func newPythonCPUAggregator(pctx *pcontext.ProfilerContext) (*pythonAggregator, error) {
@@ -48,9 +48,8 @@ func newPythonCPUAggregator(pctx *pcontext.ProfilerContext) (*pythonAggregator, 
 	}
 
 	return &pythonAggregator{
-		formatter:  f,
-		startedAt:  time.Now(),
-		sampleRate: int64(pctx.Freq),
+		formatter: f,
+		startedAt: time.Now(),
 	}, nil
 }
 
@@ -120,9 +119,11 @@ func (a *pythonAggregator) Snapshot(pctx *pcontext.ProfilerContext) (any, error)
 		return nil, fmt.Errorf("failed to marshal sample output: %w", err)
 	}
 
-	sampleRate := a.sampleRate
-	if pctx.Freq > 0 {
-		sampleRate = int64(pctx.Freq)
+	sampleRate := int64(pctx.Freq)
+	if a.sampleRateFn != nil {
+		if rate := a.sampleRateFn(); rate > 0 {
+			sampleRate = rate
+		}
 	}
 	pprofData, err := profiler.ParseRawData(
 		&profiler.ParseInput{

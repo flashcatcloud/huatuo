@@ -195,7 +195,8 @@ func TestHealthzCapabilitiesHeader(t *testing.T) {
 				_ = s.Shutdown(shutdownCtx)
 			})
 
-			resp, err := http.Get("http://" + addr + "/healthz")
+			client := &http.Client{Timeout: 5 * time.Second}
+			resp, err := client.Get("http://" + addr + "/healthz")
 			if err != nil {
 				t.Fatal(err)
 			}

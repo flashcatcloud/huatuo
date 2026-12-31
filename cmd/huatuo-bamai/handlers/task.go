@@ -20,7 +20,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"time"
@@ -47,15 +46,13 @@ type NewTaskReq struct {
 	Specs      []TaskMetricSpec `json:"specs,omitempty"`
 }
 
-var hostJobID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`)
-
 func parseHostTask(req *NewTaskReq, executable string) (*nodeprofiling.StartRequest, error) {
 	if len(req.Specs) > 0 {
 		return parseMultiHostTask(req)
 	}
 	a := req.TracerArgs
 	invalid := errors.New("invalid host profiling arguments: expected a supported mode with package-owned tools and output")
-	if req.TracerName != "profiler" || req.DataType != "db-json" || !hostJobID.MatchString(req.RequestID) ||
+	if req.TracerName != "profiler" || req.DataType != "db-json" || !profiling.IsSafeIdentifier(req.RequestID) ||
 		req.Timeout < 40 || req.Timeout >= 3600 || len(a) < 6 || a[0] != "-t" {
 		return nil, invalid
 	}
@@ -134,7 +131,7 @@ func parseHostTask(req *NewTaskReq, executable string) (*nodeprofiling.StartRequ
 			return nil, invalid
 		}
 		parsedFreq, err := strconv.Atoi(a[len(a)-1])
-		if err != nil || parsedFreq < 1 || parsedFreq > 1000 {
+		if err != nil || !profiling.IsValidSampleFreq(parsedFreq) {
 			return nil, invalid
 		}
 		freq = parsedFreq
@@ -155,7 +152,7 @@ func parseHostTask(req *NewTaskReq, executable string) (*nodeprofiling.StartRequ
 
 func parseMultiHostTask(req *NewTaskReq) (*nodeprofiling.StartRequest, error) {
 	invalid := errors.New("invalid host multi-spec profiling arguments")
-	if req.TracerName != "profiler" || req.DataType != "db-json" || !hostJobID.MatchString(req.RequestID) ||
+	if req.TracerName != "profiler" || req.DataType != "db-json" || !profiling.IsSafeIdentifier(req.RequestID) ||
 		req.Timeout < 40 || req.Timeout >= 3600 || len(req.Specs) < 2 || len(req.Specs) > 10 {
 		return nil, invalid
 	}
@@ -164,8 +161,8 @@ func parseMultiHostTask(req *NewTaskReq) (*nodeprofiling.StartRequest, error) {
 	if len(a) < 5 || a[0] != "-l" || (a[2] != "--pid" && a[2] != "--container-id") {
 		return nil, invalid
 	}
-	lang := a[1]
-	if lang != "go" && lang != "c" && lang != "c++" {
+	lang := profiling.Language(a[1])
+	if !profiling.IsNativeLanguage(lang) {
 		return nil, invalid
 	}
 
@@ -174,7 +171,7 @@ func parseMultiHostTask(req *NewTaskReq) (*nodeprofiling.StartRequest, error) {
 	specs := make([]nodeprofiling.MetricSpec, 0, len(req.Specs))
 	var hasCPU bool
 	for _, s := range req.Specs {
-		if !nodeprofiling.IsSupportedNativeProfileType(s.ProfileType) || !hostJobID.MatchString(s.TracerID) {
+		if !profiling.IsSupportedNativeProfileType(s.ProfileType) || !profiling.IsSafeIdentifier(s.TracerID) {
 			return nil, invalid
 		}
 		if _, dup := seenTracers[s.TracerID]; dup {
@@ -197,7 +194,7 @@ func parseMultiHostTask(req *NewTaskReq) (*nodeprofiling.StartRequest, error) {
 	start := &nodeprofiling.StartRequest{
 		RequestID: req.RequestID,
 		Scope:     observation.ScopeHost,
-		Spec:      profiling.Spec{Language: profiling.Language(lang)},
+		Spec:      profiling.Spec{Language: lang},
 		Specs:     specs,
 	}
 	if a[2] == "--pid" {
@@ -227,7 +224,7 @@ func parseMultiHostTask(req *NewTaskReq) (*nodeprofiling.StartRequest, error) {
 			return nil, invalid
 		}
 		parsedFreq, err := strconv.Atoi(a[len(a)-1])
-		if err != nil || parsedFreq < 1 || parsedFreq > 1000 {
+		if err != nil || !profiling.IsValidSampleFreq(parsedFreq) {
 			return nil, invalid
 		}
 		freq = parsedFreq

@@ -41,6 +41,14 @@ func TestHostCPURequest(t *testing.T) {
 		for _, mutate := range []func(*NewTaskReq){
 			func(r *NewTaskReq) { r.TracerName = "perf" },
 			func(r *NewTaskReq) { r.RequestID = "different" },
+			func(r *NewTaskReq) {
+				r.RequestID = "cp..1"
+				for i := range r.TracerArgs {
+					if r.TracerArgs[i] == "cp-1" {
+						r.TracerArgs[i] = "cp..1"
+					}
+				}
+			},
 			func(r *NewTaskReq) { r.TracerArgs[1] = "memory" },
 			func(r *NewTaskReq) { r.TracerArgs[5] = "0" },
 			func(r *NewTaskReq) { r.TracerArgs = append(r.TracerArgs, "--duration", "99") },

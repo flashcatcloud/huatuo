@@ -119,7 +119,7 @@ func (c *collapsedFileCollector) cleanup() error {
 	var errs []error
 	for _, pid := range c.pids {
 		pattern := c.pidsToFilePath[pid]
-		for seq := uint64(0); seq < c.nextSequence[pid]; seq++ {
+		for seq := range c.nextSequence[pid] {
 			path, err := windowPath(pattern, seq)
 			if err != nil {
 				errs = append(errs, err)

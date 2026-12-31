@@ -23,6 +23,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -654,9 +655,7 @@ func getXfsMounts() ([]string, error) {
 	defer mountsMu.Unlock()
 
 	if mountsInited {
-		snapshot := make([]string, len(mounts))
-		copy(snapshot, mounts)
-		return snapshot, nil
+		return slices.Clone(mounts), nil
 	}
 
 	xfsMounts, err := xfsMountPoints()
@@ -675,9 +674,7 @@ func getXfsMounts() ([]string, error) {
 	mounts = xfsMounts
 	mountsInited = true
 	log.Infof("symbol: discovered %d xfs mount(s): %v", len(mounts), mounts)
-	snapshot := make([]string, len(mounts))
-	copy(snapshot, mounts)
-	return snapshot, nil
+	return slices.Clone(mounts), nil
 }
 
 func xfsMountPointsFromHost() ([]string, error) {

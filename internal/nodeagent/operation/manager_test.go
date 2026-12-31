@@ -188,6 +188,11 @@ func TestManagerValidatesRequests(t *testing.T) {
 			request:   StartRequest{RequestID: "request", Kind: KindProfiling},
 			wantError: ErrInvalidRequest,
 		},
+		{
+			name:      "negative execution timeout",
+			request:   StartRequest{RequestID: "request", Kind: KindProfiling, Executor: executor, ExecutionTimeout: -time.Second},
+			wantError: ErrInvalidRequest,
+		},
 	}
 
 	for _, test := range tests {

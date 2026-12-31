@@ -15,6 +15,7 @@
 package executil
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -96,10 +97,7 @@ func (p *Process) Close() error {
 }
 
 func (p *Process) stopSignal() syscall.Signal {
-	if p.spec.StopSignal != 0 {
-		return p.spec.StopSignal
-	}
-	return syscall.SIGTERM
+	return cmp.Or(p.spec.StopSignal, syscall.SIGTERM)
 }
 
 func (p *Process) stopProcessGroup(ctx context.Context) error {
